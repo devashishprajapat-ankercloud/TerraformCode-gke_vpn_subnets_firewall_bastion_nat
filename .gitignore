@@ -1,0 +1,16 @@
+# Claude IDE files
+.claude/
+
+# Terraform state and sensitive files — never commit these
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+.terraform.lock.hcl
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
