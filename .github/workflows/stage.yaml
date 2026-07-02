@@ -12,21 +12,22 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: terraform-stage
+  cancel-in-progress: false
+
 env:
   TF_IN_AUTOMATION: "true"
-  TF_WORKING_DIR:                terraform/environments/stage
-  TF_VAR_project_id:             ${{ vars.GCP_PROJECT_ID }}
-  TF_VAR_node_service_account:   ximkart-stage-gke-nodes@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
-  TF_VAR_ops_user_identity:      user:devashish.prajapat@ankercloud.com
+  TF_WORKING_DIR:              terraform/environments/stage
+  TF_VAR_project_id:           ${{ vars.GCP_PROJECT_ID }}
+  TF_VAR_node_service_account: ximkart-stage-gke-nodes@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+  TF_VAR_ops_user_identity:    user:devashish.prajapat@ankercloud.com
 
 jobs:
-  plan:
-    name: "Plan · stage"
+  deploy:
+    name: "Plan + Apply · stage"
     runs-on: ubuntu-latest
-    environment: stage
-    concurrency:
-      group: plan-stage-${{ github.ref }}
-      cancel-in-progress: true
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -61,26 +62,54 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: terraform validate -no-color
 
-      - name: Debug Terraform Environment
-        shell: bash
-        run: |
-          echo "===== GitHub Variables ====="
-          echo "GCP_PROJECT_ID='${{ vars.GCP_PROJECT_ID }}'"
-          echo "SERVICE_ACCOUNT='${{ vars.SERVICE_ACCOUNT }}'"
-          echo "TF_STATE_BUCKET='${{ vars.TF_STATE_BUCKET }}'"
-
-          echo ""
-          echo "===== Environment ====="
-          env | sort | grep TF_VAR || true
-
-          echo ""
-          echo "===== Terraform Variable ====="
-          echo "TF_VAR_project_id='$TF_VAR_project_id'"
-
       - name: Terraform Plan
+        id: plan
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
+          set +e
           terraform plan \
             -input=false \
             -no-color \
-            -out=tfplan.binary
+            -detailed-exitcode \
+            -out=tfplan.binary \
+            2>&1 | tee plan.txt
+          EXIT=${PIPESTATUS[0]}
+          set -e
+
+          echo "exitcode=$EXIT" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT" -eq 0 ]; then
+            echo "result=no-changes" >> "$GITHUB_OUTPUT"
+          elif [ "$EXIT" -eq 2 ]; then
+            echo "result=changes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Terraform plan failed — see output above."
+            exit "$EXIT"
+          fi
+
+      - name: Upload Plan Artifact
+        if: steps.plan.outputs.result == 'changes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-stage-${{ github.sha }}
+          path: ${{ env.TF_WORKING_DIR }}/tfplan.binary
+          retention-days: 7
+
+      - name: No changes — nothing to apply
+        if: steps.plan.outputs.result == 'no-changes'
+        run: echo "No infrastructure changes detected. Apply skipped."
+
+      - name: Terraform Apply
+        if: steps.plan.outputs.result == 'changes'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            tfplan.binary
+
+      - name: Terraform Output
+        if: steps.plan.outputs.result == 'changes'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform output -no-color
+        continue-on-error: true
