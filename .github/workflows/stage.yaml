@@ -104,7 +104,7 @@ jobs:
         # if: steps.plan.outputs.result == 'changes'
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          terraform destroy
+          terraform destroy -input=false -auto-approve
           # terraform apply \
           #   -input=false \
           #   -auto-approve \
