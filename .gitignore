@@ -12,8 +12,7 @@ crash.log
 crash.*.log
 *.tfplan
 *.tfplan.binary
-terraform/environments/stage/tfplan
-terraform/environments/prod/tfplan
+tfplan
 override.tf
 override.tf.json
 *_override.tf
