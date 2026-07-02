@@ -97,22 +97,18 @@ resource "google_container_cluster" "cluster" {
   # Addons
   # --------------------------------------------------------------------------
   addons_config {
-    # HTTP Load Balancing addon — required if using GKE Ingress (GCE Ingress controller)
     http_load_balancing {
       disabled = false
     }
 
-    # Horizontal Pod Autoscaling
     horizontal_pod_autoscaling {
       disabled = false
     }
 
-    # NetworkPolicy is enforced via Dataplane V2; this addon is redundant with ADVANCED_DATAPATH
     network_policy_config {
       disabled = true
     }
 
-    # GCS Fuse — allows mounting GCS buckets as volumes (optional)
     gcs_fuse_csi_driver_config {
       enabled = false
     }
@@ -121,10 +117,6 @@ resource "google_container_cluster" "cluster" {
   # --------------------------------------------------------------------------
   # Network policy — enforced by Dataplane V2 (Cilium), not this toggle
   # --------------------------------------------------------------------------
-  network_policy {
-    enabled  = false    # Dataplane V2 handles this
-    provider = "CALICO" # Ignored when Dataplane V2 is active
-  }
 
   # --------------------------------------------------------------------------
   # Cluster autoscaling — profile-based autoscaling for node provisioning

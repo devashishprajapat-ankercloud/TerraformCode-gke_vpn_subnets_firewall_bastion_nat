@@ -5,16 +5,21 @@
 # CI/CD uses TF_VAR_* environment variables instead — this file is for
 # local development only. NEVER commit terraform.tfvars to source control.
 #
-# CIDR design (GCP — does NOT reuse AWS CIDRs):
-#   VPC:               10.200.0.0/16
-#   Node subnet:       10.200.28.0/22   (1,022 IPs — sized for growth)
-#   Reserved subnet:   10.200.40.0/24
-#   Pod range:         10.201.0.0/16  (secondary, must not overlap VPC)
-#   Service range:     10.202.0.0/20  (secondary, ClusterIP allocations)
-#   Control plane:     172.16.1.0/28  (Google-managed, separate RFC space)
+# CIDR design:
+#   VPC:               10.200.0.0/16       (65,534 IPs)
+#   Node subnet:       10.200.28.0/22      (1,022 IPs — GKE worker nodes)
+#   Bastion subnet:    10.200.30.0/28      (14 usable IPs — dedicated, isolated)
+#   Reserved subnet:   10.200.40.0/24      (future workloads)
+#   Pod range:         10.201.0.0/16       (secondary range, 65,536 pod IPs)
+#   Service range:     10.202.0.0/20       (secondary range, 4,096 ClusterIP IPs)
+#   Control plane:     172.16.1.0/28       (Google-managed, RFC 1918 separate block)
+#
+# Bastion access:
+#   No public IP on bastion VM.
+#   SSH via: gcloud compute ssh <name> --zone=<zone> --project=<proj> --tunnel-through-iap
 # ==============================================================================
 
-project_id  = "YOUR-GCP-PROJECT-ID"
+project_id  = "ccd-poc-project"
 region      = "asia-south1"
 environment = "stage"
 
@@ -37,14 +42,20 @@ master_ipv4_cidr_block = "172.16.1.0/28"
 release_channel        = "REGULAR"
 deletion_protection    = false
 
+# GKE API access: VPC CIDR + bastion subnet CIDR only.
+# Laptop IP 106.51.93.66/32 has been REMOVED — use IAP bastion instead.
 master_authorized_networks = [
   {
     cidr_block   = "10.200.0.0/16"
     display_name = "stage-vpc"
+  },
+  {
+    cidr_block   = "10.200.30.0/28"
+    display_name = "stage-bastion-subnet"
   }
 ]
 
-node_service_account = "ximkart-stage-gke-nodes@YOUR-GCP-PROJECT-ID.iam.gserviceaccount.com"
+node_service_account = "ximkart-stage-gke-nodes@ccd-poc-project.iam.gserviceaccount.com"
 
 system_pool_machine_type = "e2-standard-2"
 system_pool_min_nodes    = 1
@@ -61,3 +72,21 @@ node_labels = {
   "cluster"    = "ximkart-stage-gke"
   "env"        = "stage"
 }
+
+# ==============================================================================
+# Bastion Host — IAP-only, no public IP
+# ==============================================================================
+
+bastion_name         = "ximkart-stage-bastion"
+bastion_tag          = "bastion-host"
+bastion_sa_id        = "ximkart-stage-bastion-sa"
+bastion_zone         = "asia-south1-a"
+bastion_machine_type = "e2-medium"
+bastion_boot_image   = "debian-cloud/debian-12"
+bastion_disk_size_gb = 20
+bastion_subnet_cidr  = "10.200.30.0/28"
+
+# Your GCP identity for IAP SSH access.
+# Find it: gcloud auth list
+# Format:  "user:your-email@gmail.com"
+ops_user_identity = "user:your-email@gmail.com"

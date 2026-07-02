@@ -1526,9 +1526,168 @@ which is a reasonable next step if the team wants to code-ify everything.
 
 
 ================================================================================
+13. BASTION HOST (Stage — new module as of 2026-06-23)
+================================================================================
+
+WHY A BASTION WAS ADDED
+────────────────────────
+
+The GKE control plane has enable_private_endpoint = false, which means the API
+server has a public endpoint. Access is locked to master_authorized_networks.
+Previously that list included a laptop public IP. A laptop IP changes (home,
+office, VPN, travel) and must be kept in sync with the tfvars file — error-prone
+and insecure (any /32 you add leaks into the Terraform state and PR history).
+
+The bastion solves this cleanly:
+  - The bastion VM lives inside the VPC (10.200.28.x for stage)
+  - master_authorized_networks now contains ONLY the stage VPC CIDR
+    (10.200.0.0/16) — the bastion's internal IP is always inside that range
+  - Engineers SSH into the bastion and run kubectl/terraform from there
+  - Laptop IP management disappears entirely
+
+
+MODULE LOCATION
+───────────────
+
+terraform/modules/bastion/          ← reusable module
+  main.tf      — all resources (SA, IAM, static IP, 4 firewall rules, VM)
+  variables.tf — input variables with validation
+  outputs.tf   — ssh_command, startup_log_command, IPs, SA email
+
+terraform/environments/stage/main.tf    ← bastion wired in here (module "bastion")
+terraform/environments/stage/variables.tf  ← 10 new bastion variables
+terraform/environments/stage/outputs.tf   ← 6 new bastion outputs
+
+
+RESOURCES CREATED BY THE BASTION MODULE (10 resources)
+────────────────────────────────────────────────────────
+
+Resource                              | Type                                | Purpose
+──────────────────────────────────────────────────────────────────────────────────────────
+google_service_account.bastion        | IAM SA                              | Dedicated least-priv identity for the VM
+google_project_iam_member (gke-dev)   | IAM binding                         | roles/container.developer on bastion SA
+google_project_iam_member (compute)   | IAM binding                         | roles/compute.viewer on bastion SA
+google_service_account_iam_member     | SA-level IAM (token creator)        | bastion SA can generate short-lived tokens
+google_service_account_iam_member     | SA-level IAM (OS Login)             | ops_user_identity can SSH (OS Login)
+google_compute_address.bastion        | Static external IP                  | SSH endpoint that never changes on restart
+google_compute_firewall.bastion_ssh   | Firewall INGRESS                    | TCP 22 from allowed_ssh_cidrs only
+google_compute_firewall.bastion_to_master    | Firewall EGRESS              | TCP 443 to 172.16.1.0/28 (GKE control plane)
+google_compute_firewall.bastion_google_apis  | Firewall EGRESS              | TCP 443 to Private Google Access VIPs
+google_compute_firewall.bastion_internet_egress | Firewall EGRESS           | TCP 80/443 to 0.0.0.0/0 (apt/package pulls)
+google_compute_instance.bastion       | Compute VM                          | The actual bastion host
+
+
+BASTION VM SPEC (Stage)
+────────────────────────
+
+  Name:         ximkart-stage-bastion
+  Zone:         asia-south1-a  (single zone — bastion is not in the data path)
+  Machine:      e2-medium (2 vCPU, 4 GB RAM) — sufficient for CLI tooling
+  Boot disk:    20 GB pd-balanced, Debian 12 LTS
+  Network:      NIC in GKE node subnet (10.200.28.0/22), static external IP
+  SA:           ximkart-stage-bastion-sa@ccd-poc-project.iam.gserviceaccount.com
+  OS Login:     enabled — no metadata SSH keys, IAM controls access
+  Shielded VM:  secure boot + vTPM + integrity monitoring
+
+
+SECURITY MODEL
+───────────────
+
+  Who can SSH:
+    Only the principal in ops_user_identity (e.g. user:you@gmail.com) AND
+    only from a source IP in allowed_ssh_cidrs. Both conditions must be true.
+    Use gcloud compute ssh (OS Login) — no raw SSH key management needed.
+
+  What the bastion can do after SSH:
+    - Run kubectl (container.developer role) — deploy, exec, logs, port-forward
+    - Run gcloud compute describe (compute.viewer) — read-only compute inspection
+    - Cannot create/delete GCP resources, manage GKE cluster config, or touch IAM
+
+  Node protection:
+    The bastion uses tag bastion-host, which does NOT overlap with the GKE node
+    tag (ximkart-stage-gke-node). The 8 GKE firewall rules are not applied to
+    the bastion VM. The bastion has its own 4 dedicated firewall rules.
+
+  Private Google Access:
+    bastion_google_apis rule allows the bastion to reach Cloud Logging, Artifact
+    Registry, GCS, and Secret Manager without an internet path.
+
+
+STARTUP SCRIPT (runs once on first boot)
+─────────────────────────────────────────
+
+The VM metadata startup-script installs:
+  1. google-cloud-cli          — gcloud
+  2. google-cloud-cli-gke-gcloud-auth-plugin — required by kubectl for GKE auth
+  3. kubectl                   — Kubernetes CLI
+  4. terraform                 — for running infra changes from bastion
+
+Then automatically runs:
+  gcloud container clusters get-credentials ximkart-stage-gke \
+    --region asia-south1 --project ccd-poc-project
+
+This pre-configures kubectl so the first SSH session is immediately usable.
+Log at: /var/log/bastion-startup.log
+
+Verify startup completed:
+  gcloud compute ssh ximkart-stage-bastion --zone=asia-south1-a \
+    --project=ccd-poc-project \
+    --command='sudo tail -50 /var/log/bastion-startup.log'
+
+
+REQUIRED VARIABLES (no defaults — must set in tfvars)
+──────────────────────────────────────────────────────
+
+  allowed_ssh_cidrs   — list of /32 or CIDR blocks for SSH source. Never 0.0.0.0/0.
+                        Find your public IP: curl ifconfig.me
+                        Example: ["203.0.113.45/32"]
+
+  ops_user_identity   — Your GCP identity for OS Login.
+                        Find it: gcloud auth list
+                        Example: "user:devashish@gmail.com"
+
+
+HOW TO SSH AFTER APPLY
+───────────────────────
+
+  # The terraform output gives the exact command:
+  terraform output ssh_command
+
+  # Example:
+  gcloud compute ssh ximkart-stage-bastion \
+    --zone=asia-south1-a \
+    --project=ccd-poc-project
+
+  # Once inside, kubectl is already configured:
+  kubectl get nodes
+  kubectl get namespaces
+
+
+BASTION FIREWALL RULE SUMMARY
+──────────────────────────────
+
+  Rule                             | Direction | Source/Dest               | Ports    | Priority
+  ─────────────────────────────────────────────────────────────────────────────────────────────
+  ximkart-stage-bastion-allow-ssh  | INGRESS   | allowed_ssh_cidrs (your IP) | TCP 22   | 1000
+  ximkart-stage-bastion-to-gke-master | EGRESS | 172.16.1.0/28 (CP)        | TCP 443  | 1000
+  ximkart-stage-bastion-to-google-apis | EGRESS | PGA VIPs (199.36.x, 34.126.x) | TCP 443 | 1000
+  ximkart-stage-bastion-internet-egress | EGRESS | 0.0.0.0/0                | TCP 80,443 | 1100
+
+
+STAGE ENVIRONMENT — UPDATED RESOURCE COUNT (with bastion)
+──────────────────────────────────────────────────────────
+
+  Previously: 18 GCP resources (VPC, 2 subnets, Router, NAT, 8 firewall, GKE cluster, 2 node pools)
+  With bastion: 18 + 10 = 28 GCP resources for stage
+
+
+================================================================================
 END OF ENGINEERING HANDOVER DOCUMENT
+Last updated: 2026-06-23
 All values reflect current code state:
   Node subnets: /22
   Production VPC: 10.100.0.0/16 | Stage VPC: 10.200.0.0/16
+  GKE modules: gke/main.tf — system-pool + general-pool, initial_node_count variables
+  Stage environment: includes bastion module (new — 10 additional resources)
   GitHub Actions workflow: v2 with -detailed-exitcode and TF_VAR_ variable passing
 ================================================================================

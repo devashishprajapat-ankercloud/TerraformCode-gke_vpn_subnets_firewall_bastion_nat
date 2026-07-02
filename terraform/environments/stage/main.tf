@@ -1,5 +1,10 @@
 # Stage environment — same module set as prod, with stage-specific values.
-# CIDRs: VPC 10.200.0.0/16 | Nodes 10.200.28.0/22 | Pods 10.201.0.0/16 | Svc 10.202.0.0/20
+# CIDRs: VPC 10.200.0.0/16 | Nodes 10.200.28.0/22 | Bastion 10.200.30.0/28
+#        Pods 10.201.0.0/16 | Services 10.202.0.0/20 | Control plane 172.16.1.0/28
+#
+# Bastion access: IAP TCP Tunneling only. No public IP on bastion VM.
+# master_authorized_networks contains VPC CIDR + bastion subnet CIDR.
+# All kubectl access goes through: laptop → IAP → bastion → GKE API server.
 
 module "vpc" {
   source = "../../modules/vpc"
@@ -61,9 +66,16 @@ module "nat" {
   nat_ip_allocate_option             = "AUTO_ONLY"
   source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
 
+  # NAT covers both the GKE node subnet AND the bastion subnet.
+  # The bastion has no public IP, so it needs Cloud NAT for outbound internet
+  # access (startup script package downloads, apt-get, GitHub releases).
   nat_subnetworks = [
     {
       name                    = module.subnets.subnet_ids[var.gke_node_subnet_name]
+      source_ip_ranges_to_nat = ["ALL_IP_RANGES"]
+    },
+    {
+      name                    = module.bastion.bastion_subnet_self_link
       source_ip_ranges_to_nat = ["ALL_IP_RANGES"]
     }
   ]
@@ -72,7 +84,7 @@ module "nat" {
   enable_dynamic_port_allocation = true
   nat_log_filter                 = "ERRORS_ONLY"
 
-  depends_on = [module.subnets]
+  depends_on = [module.subnets, module.bastion]
 }
 
 module "firewall" {
@@ -125,4 +137,42 @@ module "gke" {
   app_pool_max_nodes    = var.app_pool_max_nodes
 
   depends_on = [module.subnets, module.firewall]
+}
+
+# ==============================================================================
+# Bastion Host (IAP-only, no public IP)
+#
+# The bastion sits in a DEDICATED /28 subnet (10.200.30.0/28), separate from
+# the GKE node subnet. This isolates bastion firewall rules from node rules
+# and makes bastion traffic clearly identifiable in VPC flow logs.
+#
+# Access path: laptop → GCP IAP proxy (35.235.240.0/20) → bastion SSH (TCP 22)
+# kubectl path: bastion → GKE API server (172.16.1.0/28, TCP 443)
+#
+# master_authorized_networks includes the bastion subnet CIDR (10.200.30.0/28)
+# so that kubectl commands from the bastion can reach the Kubernetes API server.
+# ==============================================================================
+module "bastion" {
+  source = "../../modules/bastion"
+
+  project_id  = var.project_id
+  region      = var.region
+  zone        = var.bastion_zone
+  environment = var.environment
+
+  vpc_name            = module.vpc.vpc_name
+  bastion_subnet_cidr = var.bastion_subnet_cidr
+
+  bastion_name = var.bastion_name
+  bastion_tag  = var.bastion_tag
+  bastion_sa_id = var.bastion_sa_id
+  machine_type = var.bastion_machine_type
+  boot_image   = var.bastion_boot_image
+  disk_size_gb = var.bastion_disk_size_gb
+
+  master_ipv4_cidr_block = var.master_ipv4_cidr_block
+  cluster_name           = var.cluster_name
+  ops_user_identity      = var.ops_user_identity
+
+  depends_on = [module.vpc]
 }

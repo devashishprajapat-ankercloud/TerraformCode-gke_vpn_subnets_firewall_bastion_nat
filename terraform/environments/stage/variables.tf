@@ -81,6 +81,11 @@ variable "master_ipv4_cidr_block" {
 }
 
 variable "master_authorized_networks" {
+  description = <<-EOT
+    CIDRs that may reach the Kubernetes API server.
+    Should contain only: VPC CIDR + bastion subnet CIDR.
+    Remove all laptop IPs — access goes through IAP bastion instead.
+  EOT
   type = list(object({
     cidr_block   = string
     display_name = string
@@ -89,6 +94,10 @@ variable "master_authorized_networks" {
     {
       cidr_block   = "10.200.0.0/16"
       display_name = "stage-vpc"
+    },
+    {
+      cidr_block   = "10.200.30.0/28"
+      display_name = "stage-bastion-subnet"
     }
   ]
 }
@@ -104,7 +113,7 @@ variable "deletion_protection" {
 }
 
 variable "node_service_account" {
-  description = "Email of the GCP service account for GKE nodes"
+  description = "Email of the GCP service account for GKE nodes (pre-created)"
   type        = string
 }
 
@@ -149,4 +158,70 @@ variable "node_labels" {
     "managed-by" = "terraform"
     "cluster"    = "ximkart-stage-gke"
   }
+}
+
+# ==============================================================================
+# Bastion Host variables
+# ==============================================================================
+
+variable "bastion_name" {
+  description = "Name of the bastion VM and prefix for all related resources"
+  type        = string
+  default     = "ximkart-stage-bastion"
+}
+
+variable "bastion_tag" {
+  description = "Network tag applied to the bastion VM for firewall targeting"
+  type        = string
+  default     = "bastion-host"
+}
+
+variable "bastion_sa_id" {
+  description = "Service account ID for the bastion (≤ 28 chars)"
+  type        = string
+  default     = "ximkart-stage-bastion-sa"
+}
+
+variable "bastion_zone" {
+  description = "Zone within asia-south1 to place the bastion VM"
+  type        = string
+  default     = "asia-south1-a"
+}
+
+variable "bastion_machine_type" {
+  description = "Machine type for the bastion. e2-medium is sufficient."
+  type        = string
+  default     = "e2-medium"
+}
+
+variable "bastion_boot_image" {
+  description = "Boot image for bastion. Debian 12 LTS."
+  type        = string
+  default     = "debian-cloud/debian-12"
+}
+
+variable "bastion_disk_size_gb" {
+  description = "Bastion boot disk size in GB"
+  type        = number
+  default     = 20
+}
+
+variable "bastion_subnet_cidr" {
+  description = <<-EOT
+    CIDR for the dedicated bastion subnet (separate from GKE node subnet).
+    Must be inside the VPC CIDR (10.200.0.0/16) and must not overlap other subnets.
+    A /28 gives 14 usable IPs — more than enough for one bastion VM.
+  EOT
+  type    = string
+  default = "10.200.30.0/28"
+}
+
+variable "ops_user_identity" {
+  description = <<-EOT
+    Your GCP IAM identity for IAP SSH access. Format: "user:email@domain.com"
+    Find it: gcloud auth list
+    This principal gets IAP tunnel access + OS Login on the bastion.
+  EOT
+  type        = string
+  # No default — must be set explicitly in terraform.tfvars
 }
