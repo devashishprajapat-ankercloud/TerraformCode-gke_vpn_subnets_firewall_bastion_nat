@@ -1,5 +1,5 @@
 # Stage environment — same module set as prod, with stage-specific values.
-# CIDRs: VPC 10.200.0.0/16 | Nodes 10.200.28.0/22 | Bastion 10.200.30.0/28
+# CIDRs: VPC 10.200.0.0/16 | Nodes 10.200.28.0/22 | Bastion 10.200.32.0/28
 #        Pods 10.201.0.0/16 | Services 10.202.0.0/20 | Control plane 172.16.1.0/28
 #
 # Bastion access: IAP TCP Tunneling only. No public IP on bastion VM.
@@ -142,14 +142,14 @@ module "gke" {
 # ==============================================================================
 # Bastion Host (IAP-only, no public IP)
 #
-# The bastion sits in a DEDICATED /28 subnet (10.200.30.0/28), separate from
+# The bastion sits in a DEDICATED /28 subnet (10.200.32.0/28), separate from
 # the GKE node subnet. This isolates bastion firewall rules from node rules
 # and makes bastion traffic clearly identifiable in VPC flow logs.
 #
 # Access path: laptop → GCP IAP proxy (35.235.240.0/20) → bastion SSH (TCP 22)
 # kubectl path: bastion → GKE API server (172.16.1.0/28, TCP 443)
 #
-# master_authorized_networks includes the bastion subnet CIDR (10.200.30.0/28)
+# master_authorized_networks includes the bastion subnet CIDR (10.200.32.0/28)
 # so that kubectl commands from the bastion can reach the Kubernetes API server.
 # ==============================================================================
 module "bastion" {
