@@ -101,7 +101,7 @@ jobs:
       #   run: echo "No infrastructure changes detected. Apply skipped."
 
       - name: Terraform Apply
-        if: steps.plan.outputs.result == 'changes'
+        # if: steps.plan.outputs.result == 'changes'
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform apply \
