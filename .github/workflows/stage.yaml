@@ -104,11 +104,12 @@ jobs:
         # if: steps.plan.outputs.result == 'changes'
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          terraform apply \
-            -input=false \
-            -auto-approve \
-            tfplan.binary
-
+          terraform destroy
+          # terraform apply \
+          #   -input=false \
+          #   -auto-approve \
+          #   tfplan.binary
+      
       # - name: Terraform Output
       #   if: steps.plan.outputs.result == 'changes'
       #   working-directory: ${{ env.TF_WORKING_DIR }}
