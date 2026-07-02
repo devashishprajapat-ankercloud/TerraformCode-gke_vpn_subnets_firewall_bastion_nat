@@ -61,6 +61,22 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: terraform validate -no-color
 
+      - name: Debug Terraform Environment
+        shell: bash
+        run: |
+          echo "===== GitHub Variables ====="
+          echo "GCP_PROJECT_ID='${{ vars.GCP_PROJECT_ID }}'"
+          echo "SERVICE_ACCOUNT='${{ vars.SERVICE_ACCOUNT }}'"
+          echo "TF_STATE_BUCKET='${{ vars.TF_STATE_BUCKET }}'"
+
+          echo ""
+          echo "===== Environment ====="
+          env | sort | grep TF_VAR || true
+
+          echo ""
+          echo "===== Terraform Variable ====="
+          echo "TF_VAR_project_id='$TF_VAR_project_id'"
+
       - name: Terraform Plan
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
