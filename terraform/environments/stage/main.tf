@@ -163,12 +163,12 @@ module "bastion" {
   vpc_name            = module.vpc.vpc_name
   bastion_subnet_cidr = var.bastion_subnet_cidr
 
-  bastion_name = var.bastion_name
-  bastion_tag  = var.bastion_tag
+  bastion_name  = var.bastion_name
+  bastion_tag   = var.bastion_tag
   bastion_sa_id = var.bastion_sa_id
-  machine_type = var.bastion_machine_type
-  boot_image   = var.bastion_boot_image
-  disk_size_gb = var.bastion_disk_size_gb
+  machine_type  = var.bastion_machine_type
+  boot_image    = var.bastion_boot_image
+  disk_size_gb  = var.bastion_disk_size_gb
 
   master_ipv4_cidr_block = var.master_ipv4_cidr_block
   cluster_name           = var.cluster_name

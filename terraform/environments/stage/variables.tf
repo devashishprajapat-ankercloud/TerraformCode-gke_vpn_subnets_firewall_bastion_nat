@@ -212,8 +212,8 @@ variable "bastion_subnet_cidr" {
     Must be inside the VPC CIDR (10.200.0.0/16) and must not overlap other subnets.
     A /28 gives 14 usable IPs — more than enough for one bastion VM.
   EOT
-  type    = string
-  default = "10.200.30.0/28"
+  type        = string
+  default     = "10.200.30.0/28"
 }
 
 variable "ops_user_identity" {
