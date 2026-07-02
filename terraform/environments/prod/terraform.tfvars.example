@@ -14,7 +14,7 @@
 #   Control plane:     172.16.0.0/28  (Google-managed, separate RFC space)
 # ==============================================================================
 
-project_id = "ccd-poc-project"
+project_id = "chaiyn-sit"
 region      = "asia-south1"
 environment = "prod"
 
@@ -49,7 +49,7 @@ master_authorized_networks = [
 ]
 
 # GCP Service Account email for GKE nodes (pre-created with logging/monitoring/registry roles).
-node_service_account = "ximkart-prod-gke-nodes@ccd-poc-project.iam.gserviceaccount.com"
+node_service_account = "ximkart-prod-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
 
 system_pool_machine_type = "e2-standard-2"
 system_pool_min_nodes    = 1

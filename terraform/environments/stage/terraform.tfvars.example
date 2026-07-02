@@ -19,7 +19,7 @@
 #   SSH via: gcloud compute ssh <name> --zone=<zone> --project=<proj> --tunnel-through-iap
 # ==============================================================================
 
-project_id  = "ccd-poc-project"
+project_id  = "chaiyn-sit"
 region      = "asia-south1"
 environment = "stage"
 
@@ -55,7 +55,7 @@ master_authorized_networks = [
   }
 ]
 
-node_service_account = "ximkart-stage-gke-nodes@ccd-poc-project.iam.gserviceaccount.com"
+node_service_account = "ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
 
 system_pool_machine_type = "e2-standard-2"
 system_pool_min_nodes    = 1
