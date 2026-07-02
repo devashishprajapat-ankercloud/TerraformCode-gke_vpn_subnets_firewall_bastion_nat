@@ -1,6 +1,9 @@
 # Claude IDE files
 .claude/
 
+# GCM diagnostic logs
+gcm-diagnose.log
+
 # Terraform state and sensitive files — never commit these
 *.tfstate
 *.tfstate.*
