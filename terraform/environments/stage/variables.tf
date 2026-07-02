@@ -122,6 +122,16 @@ variable "system_pool_machine_type" {
   default = "e2-standard-2"
 }
 
+variable "system_pool_disk_type" {
+  type    = string
+  default = "pd-balanced"
+}
+
+variable "system_pool_disk_size_gb" {
+  type    = number
+  default = 50
+}
+
 variable "system_pool_min_nodes" {
   type    = number
   default = 1
@@ -135,6 +145,16 @@ variable "system_pool_max_nodes" {
 variable "app_pool_machine_type" {
   type    = string
   default = "e2-standard-2"
+}
+
+variable "app_pool_disk_type" {
+  type    = string
+  default = "pd-balanced"
+}
+
+variable "app_pool_disk_size_gb" {
+  type    = number
+  default = 50
 }
 
 variable "app_pool_min_nodes" {

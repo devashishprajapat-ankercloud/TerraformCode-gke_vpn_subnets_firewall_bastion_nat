@@ -128,11 +128,15 @@ module "gke" {
 
   system_pool_name         = "system-pool"
   system_pool_machine_type = var.system_pool_machine_type
+  system_pool_disk_type    = var.system_pool_disk_type
+  system_pool_disk_size_gb = var.system_pool_disk_size_gb
   system_pool_min_nodes    = var.system_pool_min_nodes
   system_pool_max_nodes    = var.system_pool_max_nodes
 
   app_pool_name         = "general-pool"
   app_pool_machine_type = var.app_pool_machine_type
+  app_pool_disk_type    = var.app_pool_disk_type
+  app_pool_disk_size_gb = var.app_pool_disk_size_gb
   app_pool_min_nodes    = var.app_pool_min_nodes
   app_pool_max_nodes    = var.app_pool_max_nodes
 

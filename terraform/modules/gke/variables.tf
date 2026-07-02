@@ -109,6 +109,18 @@ variable "system_pool_machine_type" {
   default     = "e2-standard-2"
 }
 
+variable "system_pool_disk_type" {
+  description = "Boot disk type for system pool nodes. Use pd-balanced for stage, pd-ssd for prod."
+  type        = string
+  default     = "pd-balanced"
+}
+
+variable "system_pool_disk_size_gb" {
+  description = "Boot disk size in GB for system pool nodes"
+  type        = number
+  default     = 50
+}
+
 variable "system_pool_initial_node_count" {
   description = "Initial nodes per zone in system pool"
   type        = number
@@ -140,6 +152,18 @@ variable "app_pool_machine_type" {
   description = "Machine type for application pool nodes"
   type        = string
   default     = "e2-standard-4"
+}
+
+variable "app_pool_disk_type" {
+  description = "Boot disk type for app pool nodes. Use pd-balanced for stage, pd-ssd for prod."
+  type        = string
+  default     = "pd-balanced"
+}
+
+variable "app_pool_disk_size_gb" {
+  description = "Boot disk size in GB for app pool nodes"
+  type        = number
+  default     = 50
 }
 
 variable "app_pool_initial_node_count" {

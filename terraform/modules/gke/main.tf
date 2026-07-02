@@ -207,8 +207,8 @@ resource "google_container_node_pool" "system_pool" {
 
   node_config {
     machine_type = var.system_pool_machine_type
-    disk_type    = "pd-ssd"
-    disk_size_gb = 100
+    disk_type    = var.system_pool_disk_type
+    disk_size_gb = var.system_pool_disk_size_gb
     image_type   = "COS_CONTAINERD"   # Container-Optimized OS — hardened, minimal
 
     # Dedicated service account for system pool nodes.
@@ -287,8 +287,8 @@ resource "google_container_node_pool" "app_pool" {
 
   node_config {
     machine_type = var.app_pool_machine_type
-    disk_type    = "pd-ssd"
-    disk_size_gb = 100
+    disk_type    = var.app_pool_disk_type
+    disk_size_gb = var.app_pool_disk_size_gb
     image_type   = "COS_CONTAINERD"
 
     service_account = var.node_service_account

@@ -58,10 +58,14 @@ master_authorized_networks = [
 node_service_account = "ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
 
 system_pool_machine_type = "e2-standard-2"
+system_pool_disk_type    = "pd-balanced"
+system_pool_disk_size_gb = 50
 system_pool_min_nodes    = 1
 system_pool_max_nodes    = 2
 
 app_pool_machine_type = "e2-standard-2"
+app_pool_disk_type    = "pd-balanced"
+app_pool_disk_size_gb = 50
 app_pool_min_nodes    = 1
 app_pool_max_nodes    = 3
 
