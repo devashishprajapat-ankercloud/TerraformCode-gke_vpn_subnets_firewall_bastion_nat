@@ -18,6 +18,6 @@ terraform {
   }
 
   # Backend is configured at runtime via -backend-config in CI.
-  # For local runs: terraform init -backend-config="bucket=YOUR-BUCKET" -backend-config="prefix=prod/gke"
+  # For local runs: terraform init -backend-config="bucket=chaiyn-tf-state" -backend-config="prefix=prod"
   backend "gcs" {}
 }
