@@ -45,7 +45,7 @@ variable "gke_node_subnet_name" {
 variable "gke_node_subnet_cidr" {
   description = "Primary CIDR for GKE node subnet (maps to AWS private app subnet)"
   type        = string
-  default     = "10.10.30.0/24"
+  default     = "10.100.28.0/22"
 }
 
 variable "future_subnet_name" {
@@ -57,7 +57,7 @@ variable "future_subnet_name" {
 variable "future_subnet_cidr" {
   description = "CIDR for reserved future-use subnet"
   type        = string
-  default     = "10.10.40.0/24"
+  default     = "10.100.40.0/24"
 }
 
 variable "pods_secondary_range_name" {
@@ -69,7 +69,7 @@ variable "pods_secondary_range_name" {
 variable "pods_cidr" {
   description = "CIDR for the GKE pod secondary range"
   type        = string
-  default     = "10.100.0.0/16"
+  default     = "10.101.0.0/16"
 }
 
 variable "services_secondary_range_name" {
@@ -81,7 +81,7 @@ variable "services_secondary_range_name" {
 variable "services_cidr" {
   description = "CIDR for the GKE service secondary range"
   type        = string
-  default     = "10.101.0.0/20"
+  default     = "10.102.0.0/20"
 }
 
 # ------------------------------------------------------------------------------
@@ -122,7 +122,7 @@ variable "master_authorized_networks" {
   }))
   default = [
     {
-      cidr_block   = "10.10.0.0/16"
+      cidr_block   = "10.100.0.0/16"
       display_name = "prod-vpc"
     }
   ]

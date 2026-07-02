@@ -112,15 +112,15 @@ gcp terraform/
 │  GCP Project  (asia-south1)                                          │
 │                                                                       │
 │  ┌────────────────────────────────────────────────────────────────┐  │
-│  │  VPC: ximkart-prod-vpc  (10.10.0.0/16)                        │  │
+│  │  VPC: ximkart-prod-vpc  (10.100.0.0/16)                       │  │
 │  │                                                                │  │
 │  │  ┌──────────────────────────────────────────────────────────┐ │  │
-│  │  │  Subnet: ximkart-prod-gke-nodes  (10.10.30.0/24)        │ │  │
+│  │  │  Subnet: ximkart-prod-gke-nodes  (10.100.28.0/22)       │ │  │
 │  │  │  Private Google Access: ENABLED                          │ │  │
 │  │  │  Flow Logs: ENABLED                                      │ │  │
 │  │  │                                                          │ │  │
-│  │  │  Secondary Range: gke-pods      (10.100.0.0/16)         │ │  │
-│  │  │  Secondary Range: gke-services  (10.101.0.0/20)         │ │  │
+│  │  │  Secondary Range: gke-pods      (10.101.0.0/16)         │ │  │
+│  │  │  Secondary Range: gke-services  (10.102.0.0/20)         │ │  │
 │  │  │                                                          │ │  │
 │  │  │  ┌──────────────┐    ┌──────────────────────────────┐   │ │  │
 │  │  │  │ System Pool  │    │ Application Pool (general)   │   │ │  │
@@ -137,7 +137,7 @@ gcp terraform/
 │  │  └──────────────────────────────────────────────────────────┘ │  │
 │  │                                                                │  │
 │  │  ┌──────────────────────────────────────────────────────────┐ │  │
-│  │  │  Subnet: ximkart-prod-reserved  (10.10.40.0/24)         │ │  │
+│  │  │  Subnet: ximkart-prod-reserved  (10.100.40.0/24)        │ │  │
 │  │  │  Reserved for future workloads                           │ │  │
 │  │  └──────────────────────────────────────────────────────────┘ │  │
 │  │                                                                │  │
@@ -160,29 +160,29 @@ gcp terraform/
 
 | AWS Concept | AWS Value | GCP Equivalent | GCP Value |
 |---|---|---|---|
-| VPC | STPL-PROD-VPC (10.10.0.0/16) | VPC Network | ximkart-prod-vpc (10.10.0.0/16) |
+| VPC | STPL-PROD-VPC (10.10.0.0/16) | VPC Network | ximkart-prod-vpc (10.100.0.0/16) |
 | Region | ap-south-1 (Mumbai) | Region | asia-south1 (Mumbai) |
 | Availability Zone (2 AZs) | ap-south-1a / ap-south-1b | Zone | GKE auto-spreads across a/b/c |
-| Private App Subnet 1a | 10.10.30.0/24 | GKE Node Subnet | 10.10.30.0/24 (regional) |
-| Private App Subnet 1b | 10.10.40.0/24 | Reserved Subnet | 10.10.40.0/24 (future use) |
+| Private App Subnet 1a | 10.10.30.0/24 | GKE Node Subnet | 10.100.28.0/22 (regional) |
+| Private App Subnet 1b | 10.10.40.0/24 | Reserved Subnet | 10.100.40.0/24 (future use) |
 | NAT Gateway | 1 shared, in 10.10.10.0/24 | Cloud NAT | ximkart-prod-nat (auto IPs) |
 | Route Table (private) | Routes through NAT GW | Cloud NAT + Router | Automatic, no route table needed |
 | Security Group | Stateful, per-instance | VPC Firewall Rules | Stateful, tag-based |
 | ECS Cluster (sl-api-prod) | EC2 Launch Type | GKE Node Pool | general-pool (e2-standard-4) |
 | ECS Cluster (sl-app-prod) | EC2 Launch Type | GKE Node Pool | general-pool (e2-standard-4) |
-| Pod CIDR (ECS task IPs) | From VPC subnet | Pod Secondary Range | 10.100.0.0/16 (separate range) |
-| No service concept in ECS | N/A | Service Secondary Range | 10.101.0.0/20 |
+| Pod CIDR (ECS task IPs) | From VPC subnet | Pod Secondary Range | 10.101.0.0/16 (separate range) |
+| No service concept in ECS | N/A | Service Secondary Range | 10.102.0.0/20 |
 
 ### Key AWS vs GCP Differences Handled in This Code
 
 **1. Subnets are regional in GCP, not per-AZ.**
-In AWS, `10.10.30.0/24` is locked to `ap-south-1a`. In GCP, a single subnet covers the entire `asia-south1` region. A regional GKE cluster automatically places nodes across `asia-south1-a`, `asia-south1-b`, and `asia-south1-c` within that one subnet. This gives better HA than 2 AZs in AWS.
+In AWS, `10.10.30.0/24` is locked to `ap-south-1a`. In GCP, the equivalent `10.100.28.0/22` covers the entire `asia-south1` region. A regional GKE cluster automatically places nodes across `asia-south1-a`, `asia-south1-b`, and `asia-south1-c` within that one subnet. This gives better HA than 2 AZs in AWS.
 
 **2. No route tables.**
 In AWS, private subnets need a route table pointing `0.0.0.0/0` → NAT Gateway. In GCP, Cloud NAT handles this automatically. No route table resource is needed.
 
 **3. Pod IPs come from a separate CIDR (secondary range).**
-In AWS ECS, task IPs come from the subnet CIDR. In GCP VPC-native GKE, pod IPs come from a secondary IP range (`10.100.0.0/16`) attached to the node subnet. This avoids exhausting the node subnet's `/24`.
+In AWS ECS, task IPs come from the subnet CIDR. In GCP VPC-native GKE, pod IPs come from a secondary IP range (`10.101.0.0/16`) attached to the node subnet. This avoids exhausting the node subnet's `/24`. Note: the pod range must not overlap with the VPC CIDR (`10.100.0.0/16`) — hence using `10.101.0.0/16`.
 
 **4. Security Groups → Firewall Rules (tag-based).**
 AWS security groups are attached to ENIs. GCP firewall rules are attached to the VPC and scoped by network tags on instances. All GKE nodes get the tag `ximkart-prod-gke-node`, and all 8 firewall rules target that tag.
@@ -191,21 +191,36 @@ AWS security groups are attached to ENIs. GCP firewall rules are attached to the
 
 ## 5. IP Address Plan
 
+### Production IP Plan
+
 | Range | CIDR | Size | Purpose |
 |---|---|---|---|
-| VPC | 10.10.0.0/16 | 65,534 IPs | Entire production VPC |
-| GKE Node Subnet | 10.10.30.0/24 | 254 IPs | GKE worker nodes (primary IPs) |
-| Reserved Subnet | 10.10.40.0/24 | 254 IPs | Future workloads |
-| Pod Secondary Range | 10.100.0.0/16 | 65,536 IPs | Pod IP allocation (alias IPs) |
-| Service Secondary Range | 10.101.0.0/20 | 4,096 IPs | ClusterIP service allocation |
+| VPC | 10.100.0.0/16 | 65,534 IPs | Entire production VPC |
+| GKE Node Subnet | 10.100.28.0/22 | 1,022 IPs | GKE worker nodes (primary IPs) |
+| Reserved Subnet | 10.100.40.0/24 | 254 IPs | Future workloads |
+| Pod Secondary Range | 10.101.0.0/16 | 65,536 IPs | Pod IP allocation (alias IPs) |
+| Service Secondary Range | 10.102.0.0/20 | 4,096 IPs | ClusterIP service allocation |
 | Control Plane CIDR | 172.16.0.0/28 | 16 IPs | GKE control plane (Google-managed) |
+
+### Stage IP Plan
+
+| Range | CIDR | Size | Purpose |
+|---|---|---|---|
+| VPC | 10.200.0.0/16 | 65,534 IPs | Entire stage VPC |
+| GKE Node Subnet | 10.200.28.0/22 | 1,022 IPs | GKE worker nodes (primary IPs) |
+| Reserved Subnet | 10.200.40.0/24 | 254 IPs | Future workloads |
+| Pod Secondary Range | 10.201.0.0/16 | 65,536 IPs | Pod IP allocation (alias IPs) |
+| Service Secondary Range | 10.202.0.0/20 | 4,096 IPs | ClusterIP service allocation |
+| Control Plane CIDR | 172.16.1.0/28 | 16 IPs | GKE control plane (Google-managed) |
 
 ### Why These Ranges Were Chosen
 
-- **10.100.0.0/16 for pods:** A `/16` gives 65,536 pod IPs. With `e2-standard-4` nodes (max 110 pods/node) and max 10 nodes/zone × 3 zones = 30 nodes max = 3,300 pods. The `/16` gives ~20× headroom.
-- **10.101.0.0/20 for services:** A `/20` gives 4,096 service IPs. Kubernetes typically runs hundreds of services. 4,096 is ample for production.
-- **172.16.0.0/28 for control plane:** RFC 1918 space outside the main VPC CIDR. Google requires exactly `/28`. This range is not routable in your VPC — it's a Google-managed peered network.
-- **No overlap:** All four ranges (10.10.0.0/16, 10.100.0.0/16, 10.101.0.0/20, 172.16.0.0/28) have zero overlap.
+- **VPC CIDRs do not reuse AWS CIDRs.** AWS used `10.10.0.0/16` (prod) and `10.20.0.0/16` (stage). GCP uses `10.100.0.0/16` and `10.200.0.0/16`. This avoids routing conflicts if you ever connect AWS and GCP via VPN or Interconnect.
+- **Pod range is one /16 above the VPC.** GKE secondary ranges must not overlap the VPC CIDR. Using `10.101.0.0/16` (one block above `10.100.0.0/16`) keeps the layout readable and collision-free.
+- **10.101.0.0/16 for prod pods:** 65,536 IPs. With max 30 nodes × 110 pods/node = 3,300 max pods. ~20× headroom.
+- **10.102.0.0/20 for prod services:** 4,096 ClusterIP IPs. Ample for hundreds of services.
+- **172.16.0.0/28 for control plane:** RFC 1918 space, completely outside the 10.x.x.x blocks. Google requires exactly `/28`. This range lives in a Google-managed peered VPC — you never route to it directly.
+- **No overlap across all eight ranges:** prod VPC, prod pods, prod services, prod control plane, stage VPC, stage pods, stage services, stage control plane — zero overlap verified.
 
 ---
 
@@ -255,12 +270,12 @@ AWS security groups are attached to ENIs. GCP firewall rules are attached to the
 
 **Two subnets created in prod:**
 
-1. `ximkart-prod-gke-nodes` — `10.10.30.0/24`
+1. `ximkart-prod-gke-nodes` — `10.100.28.0/22`
    - `private_ip_google_access = true` → Private Google Access enabled
    - `enable_flow_logs = true` → VPC flow logs at 50% sampling every 5 seconds
    - Two secondary ranges attached: `gke-pods` and `gke-services`
 
-2. `ximkart-prod-reserved` — `10.10.40.0/24`
+2. `ximkart-prod-reserved` — `10.100.40.0/24`
    - `private_ip_google_access = true`
    - No secondary ranges (not used for GKE)
    - No flow logs (not active)
@@ -304,7 +319,7 @@ Without secondary ranges, GKE would use "routes-based" networking where pod IPs 
 | `enable_dynamic_port_allocation` | `true` | Nodes can borrow extra ports beyond `min_ports_per_vm` during traffic spikes. Prevents port exhaustion on burst. |
 | `nat_log_filter` | `ERRORS_ONLY` | Logs only failed NAT translations. Change to `ALL` temporarily when debugging connectivity. |
 
-**Mirrors AWS:** The single shared NAT Gateway in `10.10.10.0/24`. In GCP, Cloud NAT is regional and doesn't need to live in a specific subnet — it's attached to the Cloud Router which is attached to the VPC.
+Cloud NAT is regional — it doesn't live in a specific subnet. It's attached to the Cloud Router which is attached to the VPC.
 
 ---
 
@@ -568,13 +583,13 @@ Layer 8: Security posture scanning       (GKE Security Posture Basic)
 ### What Happens to Traffic
 
 **Outbound (node → internet):**
-Node (private IP `10.10.30.x`) → Cloud NAT → Internet with NAT-translated public IP. No public IP on the node itself.
+Node (private IP `10.100.28.x–10.100.31.x`) → Cloud NAT → Internet with NAT-translated public IP. No public IP on the node itself.
 
 **Outbound (node → Google APIs):**
 Node → Private Google Access (subnet setting) → Google API via internal Google network. Traffic never leaves Google's network. Uses virtual IPs `199.36.153.4/30` and `199.36.153.8/30`.
 
 **Inbound to API server (kubectl):**
-Your machine → Public endpoint of API server (Google-managed) → Authentication check → Master authorized network CIDR check (`10.10.0.0/16`) → Authorized.
+Your machine → Public endpoint of API server (Google-managed) → Authentication check → Master authorized network CIDR check (`10.100.0.0/16`) → Authorized.
 
 **Inbound to nodes:**
 Any traffic not matching the 7 allow rules hits the explicit deny-all at priority 65534. Logged to Cloud Logging.
@@ -588,8 +603,8 @@ All rules target network tag: `ximkart-prod-gke-node`
 | # | Rule Name | Direction | Source/Dest | Protocol/Ports | Priority | Purpose |
 |---|---|---|---|---|---|---|
 | 1 | `ximkart-prod-gke-master-to-nodes` | INGRESS | `172.16.0.0/28` (control plane) | TCP: 443, 8443, 9443, 10250, 15017 | 1000 | Control plane reaches kubelet API, webhooks, metrics server |
-| 2 | `ximkart-prod-gke-nodes-to-nodes` | INGRESS | `10.10.30.0/24` (node subnet) | TCP/UDP: all, ICMP | 1000 | Node-to-node communication for DaemonSets, kubelet, kube-proxy |
-| 3 | `ximkart-prod-gke-pods-to-pods` | INGRESS | `10.100.0.0/16` (pod range) | TCP/UDP: all, ICMP | 1000 | Pod-to-pod traffic (VPC-native alias IPs) |
+| 2 | `ximkart-prod-gke-nodes-to-nodes` | INGRESS | `10.100.28.0/22` (node subnet) | TCP/UDP: all, ICMP | 1000 | Node-to-node communication for DaemonSets, kubelet, kube-proxy |
+| 3 | `ximkart-prod-gke-pods-to-pods` | INGRESS | `10.101.0.0/16` (pod range) | TCP/UDP: all, ICMP | 1000 | Pod-to-pod traffic (VPC-native alias IPs) |
 | 4 | `ximkart-prod-gke-allow-health-checks` | INGRESS | `35.191.0.0/16`, `130.211.0.0/22` | TCP: all | 1000 | GCP load balancer health check probes |
 | 5 | `ximkart-prod-gke-nodes-to-master` | EGRESS | `172.16.0.0/28` (control plane) | TCP: 443, 10250 | 1000 | Nodes register with, and report to, control plane |
 | 6 | `ximkart-prod-gke-nodes-to-google-apis` | EGRESS | `199.36.153.4/30`, `199.36.153.8/30`, `34.126.0.0/18` | TCP: 443 | 1000 | Private Google Access to Cloud APIs |
@@ -626,18 +641,18 @@ All variables are defined in `environments/prod/variables.tf` and set in `terraf
 | `environment` | `prod` | No | Environment label |
 | `vpc_name` | `ximkart-prod-vpc` | No | VPC name |
 | `gke_node_subnet_name` | `ximkart-prod-gke-nodes` | No | Primary node subnet name |
-| `gke_node_subnet_cidr` | `10.10.30.0/24` | No | Primary node subnet CIDR |
+| `gke_node_subnet_cidr` | `10.100.28.0/22` | No | Primary node subnet CIDR |
 | `future_subnet_name` | `ximkart-prod-reserved` | No | Reserved subnet name |
-| `future_subnet_cidr` | `10.10.40.0/24` | No | Reserved subnet CIDR |
+| `future_subnet_cidr` | `10.100.40.0/24` | No | Reserved subnet CIDR |
 | `pods_secondary_range_name` | `gke-pods` | No | Pod range name (must match GKE config) |
-| `pods_cidr` | `10.100.0.0/16` | No | Pod CIDR |
+| `pods_cidr` | `10.101.0.0/16` | No | Pod CIDR |
 | `services_secondary_range_name` | `gke-services` | No | Service range name |
-| `services_cidr` | `10.101.0.0/20` | No | Service CIDR |
+| `services_cidr` | `10.102.0.0/20` | No | Service CIDR |
 | `router_name` | `ximkart-prod-router` | No | Cloud Router name |
 | `nat_name` | `ximkart-prod-nat` | No | Cloud NAT name |
 | `cluster_name` | `ximkart-prod-gke` | No | GKE cluster name |
 | `master_ipv4_cidr_block` | `172.16.0.0/28` | No | Control plane CIDR |
-| `master_authorized_networks` | `[{10.10.0.0/16}]` | No | CIDRs allowed to reach API server |
+| `master_authorized_networks` | `[{10.100.0.0/16}]` | No | CIDRs allowed to reach API server |
 | `release_channel` | `REGULAR` | No | GKE release channel |
 | `deletion_protection` | `true` | No | Prevent accidental cluster deletion |
 | `node_service_account` | — | **YES** | GCP SA email for GKE nodes |
@@ -781,7 +796,7 @@ Edit `terraform.tfvars`:
 ```hcl
 master_authorized_networks = [
   {
-    cidr_block   = "10.10.0.0/16"
+    cidr_block   = "10.100.0.0/16"
     display_name = "prod-vpc"
   },
   {

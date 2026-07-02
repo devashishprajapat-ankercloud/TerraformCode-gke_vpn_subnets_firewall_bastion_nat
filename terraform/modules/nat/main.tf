@@ -2,7 +2,7 @@
 # Module: nat
 # Creates Cloud Router + Cloud NAT for private node outbound internet access.
 #
-# Mirrors the single shared NAT Gateway in PROD (10.10.10.0/24).
+# Provides outbound internet access for private GKE nodes (no public IPs on nodes).
 # Cloud Router is required as the control plane for NAT and future BGP/VPN.
 # Cloud NAT allows private GKE nodes to pull container images and reach
 # external APIs without a public IP on the node.

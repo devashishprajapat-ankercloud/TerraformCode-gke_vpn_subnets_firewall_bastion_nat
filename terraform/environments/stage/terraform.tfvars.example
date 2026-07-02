@@ -1,0 +1,63 @@
+# ==============================================================================
+# terraform.tfvars.example — Stage environment
+#
+# Copy to terraform.tfvars and fill in your values for local runs.
+# CI/CD uses TF_VAR_* environment variables instead — this file is for
+# local development only. NEVER commit terraform.tfvars to source control.
+#
+# CIDR design (GCP — does NOT reuse AWS CIDRs):
+#   VPC:               10.200.0.0/16
+#   Node subnet:       10.200.28.0/22   (1,022 IPs — sized for growth)
+#   Reserved subnet:   10.200.40.0/24
+#   Pod range:         10.201.0.0/16  (secondary, must not overlap VPC)
+#   Service range:     10.202.0.0/20  (secondary, ClusterIP allocations)
+#   Control plane:     172.16.1.0/28  (Google-managed, separate RFC space)
+# ==============================================================================
+
+project_id  = "YOUR-GCP-PROJECT-ID"
+region      = "asia-south1"
+environment = "stage"
+
+vpc_name = "ximkart-stage-vpc"
+
+gke_node_subnet_name          = "ximkart-stage-gke-nodes"
+gke_node_subnet_cidr          = "10.200.28.0/22"
+future_subnet_name            = "ximkart-stage-reserved"
+future_subnet_cidr            = "10.200.40.0/24"
+pods_secondary_range_name     = "gke-pods"
+pods_cidr                     = "10.201.0.0/16"
+services_secondary_range_name = "gke-services"
+services_cidr                 = "10.202.0.0/20"
+
+router_name = "ximkart-stage-router"
+nat_name    = "ximkart-stage-nat"
+
+cluster_name           = "ximkart-stage-gke"
+master_ipv4_cidr_block = "172.16.1.0/28"
+release_channel        = "REGULAR"
+deletion_protection    = false
+
+master_authorized_networks = [
+  {
+    cidr_block   = "10.200.0.0/16"
+    display_name = "stage-vpc"
+  }
+]
+
+node_service_account = "ximkart-stage-gke-nodes@YOUR-GCP-PROJECT-ID.iam.gserviceaccount.com"
+
+system_pool_machine_type = "e2-standard-2"
+system_pool_min_nodes    = 1
+system_pool_max_nodes    = 2
+
+app_pool_machine_type = "e2-standard-2"
+app_pool_min_nodes    = 1
+app_pool_max_nodes    = 3
+
+node_tags = ["ximkart-stage-gke-node"]
+
+node_labels = {
+  "managed-by" = "terraform"
+  "cluster"    = "ximkart-stage-gke"
+  "env"        = "stage"
+}

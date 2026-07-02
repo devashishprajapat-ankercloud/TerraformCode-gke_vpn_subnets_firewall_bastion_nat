@@ -7,7 +7,7 @@
 *.tfvars
 !*.tfvars.example
 .terraform/
-.terraform.lock.hcl
+# .terraform.lock.hcl is intentionally NOT ignored — commit it to pin provider versions
 crash.log
 crash.*.log
 override.tf

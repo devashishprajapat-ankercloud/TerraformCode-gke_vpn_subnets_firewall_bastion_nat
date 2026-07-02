@@ -1,71 +1,57 @@
 # ==============================================================================
-# terraform.tfvars.example
+# terraform.tfvars.example — Production environment
 #
-# Copy this file to terraform.tfvars and fill in your values.
-# NEVER commit terraform.tfvars to source control (add to .gitignore).
+# Copy this file to terraform.tfvars and fill in your values for local runs.
+# CI/CD uses TF_VAR_* environment variables instead — this file is for
+# local development only. NEVER commit terraform.tfvars to source control.
+#
+# CIDR design (GCP — does NOT reuse AWS CIDRs):
+#   VPC:               10.100.0.0/16
+#   Node subnet:       10.100.28.0/22   (1,022 IPs — sized for growth)
+#   Reserved subnet:   10.100.40.0/24
+#   Pod range:         10.101.0.0/16  (secondary, must not overlap VPC)
+#   Service range:     10.102.0.0/20  (secondary, ClusterIP allocations)
+#   Control plane:     172.16.0.0/28  (Google-managed, separate RFC space)
 # ==============================================================================
 
-# ------------------------------------------------------------------------------
-# Project & Region
-# ------------------------------------------------------------------------------
-project_id  = "YOUR-GCP-PROJECT-ID"    # Replace with your actual GCP project ID
+project_id  = "YOUR-GCP-PROJECT-ID"
 region      = "asia-south1"
 environment = "prod"
 
-# ------------------------------------------------------------------------------
-# VPC
-# ------------------------------------------------------------------------------
 vpc_name = "ximkart-prod-vpc"
 
-# ------------------------------------------------------------------------------
-# Subnets
-# ------------------------------------------------------------------------------
 gke_node_subnet_name          = "ximkart-prod-gke-nodes"
-gke_node_subnet_cidr          = "10.10.30.0/24"
+gke_node_subnet_cidr          = "10.100.28.0/22"
 future_subnet_name            = "ximkart-prod-reserved"
-future_subnet_cidr            = "10.10.40.0/24"
+future_subnet_cidr            = "10.100.40.0/24"
 pods_secondary_range_name     = "gke-pods"
-pods_cidr                     = "10.100.0.0/16"
+pods_cidr                     = "10.101.0.0/16"
 services_secondary_range_name = "gke-services"
-services_cidr                 = "10.101.0.0/20"
+services_cidr                 = "10.102.0.0/20"
 
-# ------------------------------------------------------------------------------
-# Cloud NAT
-# ------------------------------------------------------------------------------
 router_name = "ximkart-prod-router"
 nat_name    = "ximkart-prod-nat"
 
-# ------------------------------------------------------------------------------
-# GKE Cluster
-# ------------------------------------------------------------------------------
 cluster_name           = "ximkart-prod-gke"
 master_ipv4_cidr_block = "172.16.0.0/28"
 release_channel        = "REGULAR"
 deletion_protection    = true
 
-# Add your VPN, Bastion, or on-prem CIDRs below as needed
 master_authorized_networks = [
   {
-    cidr_block   = "10.10.0.0/16"
+    cidr_block   = "10.100.0.0/16"
     display_name = "prod-vpc"
   }
-  # Uncomment and add if you need access from a specific bastion or VPN:
+  # Add VPN, bastion, or on-prem CIDRs here as needed:
   # {
-  #   cidr_block   = "10.10.5.0/24"
+  #   cidr_block   = "10.100.5.0/24"
   #   display_name = "bastion-subnet"
   # }
 ]
 
-# GCP Service Account email for GKE nodes.
-# Create with: gcloud iam service-accounts create ximkart-prod-gke-nodes \
-#   --project=YOUR-PROJECT-ID
-# Then grant: roles/logging.logWriter, roles/monitoring.metricWriter,
-#             roles/monitoring.viewer, roles/artifactregistry.reader
+# GCP Service Account email for GKE nodes (pre-created with logging/monitoring/registry roles).
 node_service_account = "ximkart-prod-gke-nodes@YOUR-GCP-PROJECT-ID.iam.gserviceaccount.com"
 
-# ------------------------------------------------------------------------------
-# Node Pools
-# ------------------------------------------------------------------------------
 system_pool_machine_type = "e2-standard-2"
 system_pool_min_nodes    = 1
 system_pool_max_nodes    = 3

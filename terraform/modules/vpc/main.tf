@@ -3,7 +3,7 @@
 # Creates a custom-mode VPC network.
 #
 # Custom-mode VPCs give full CIDR control — no auto-subnets are created.
-# This mirrors the STPL-PROD-VPC (10.10.0.0/16) design from AWS.
+# Custom-mode VPC — no auto-subnets, full CIDR control per environment.
 # ==============================================================================
 
 resource "google_compute_network" "vpc" {

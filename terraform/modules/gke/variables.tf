@@ -51,12 +51,7 @@ variable "master_authorized_networks" {
     cidr_block   = string
     display_name = string
   }))
-  default = [
-    {
-      cidr_block   = "10.10.0.0/16"
-      display_name = "prod-vpc"
-    }
-  ]
+  default = []
 }
 
 variable "release_channel" {

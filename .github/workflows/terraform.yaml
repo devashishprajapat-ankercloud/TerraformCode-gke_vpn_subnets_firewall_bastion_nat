@@ -1,0 +1,696 @@
+# ==============================================================================
+# .github/workflows/terraform.yaml
+#
+# Pattern  : Changed-Path Multi-Environment with Promote-Left
+# Auth     : GCP Workload Identity Federation — no service-account key files
+# State    : GCS backend with native state locking, one prefix per environment
+# Envs     : stage (auto-deploy) ──► production (manual approval gate)
+#
+# PR flow  : detect-changes → plan-stage and/or plan-prod → post PR comment
+# Merge flow: detect-changes → apply-stage (auto) → apply-prod (approval)
+#
+# Module change policy:
+#   terraform/modules/** touches → BOTH stage and prod are flagged.
+#   Reason: modules are shared. The only reliable source of truth for
+#   "what changed in this environment" is `terraform plan`. If a module
+#   edit is cosmetic, -detailed-exitcode returns 0 (no changes) and
+#   apply is skipped automatically. Over-triggering is safe;
+#   under-triggering is a production incident.
+# ==============================================================================
+
+name: Terraform
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yaml"
+
+# ─── Least-privilege permissions ─────────────────────────────────────────────
+# contents:read       — clone the repository
+# pull-requests:write — post and update plan comments on PRs
+# id-token:write      — exchange GitHub OIDC token with GCP Workload Identity
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+# ─── Global Terraform environment ────────────────────────────────────────────
+# TF_IN_AUTOMATION suppresses interactive prompts and cursor-control sequences
+# that would pollute CI logs.
+env:
+  TF_IN_AUTOMATION: "true"
+
+# ==============================================================================
+# JOB: detect-changes
+# ------------------------------------------------------------------------------
+# Reads the PR diff (or push diff) and emits two boolean outputs:
+#   stage=true/false
+#   prod=true/false
+#
+# These drive the if-conditions on every downstream job so only the
+# affected environment runs — saving minutes and avoiding unnecessary
+# state reads against GCS.
+# ==============================================================================
+jobs:
+
+  detect-changes:
+    name: Detect Changed Environments
+    runs-on: ubuntu-latest
+    outputs:
+      stage: ${{ steps.filter.outputs.stage }}
+      prod:  ${{ steps.filter.outputs.prod }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          # Module changes flag both environments — see header comment above.
+          filters: |
+            stage:
+              - 'terraform/environments/stage/**'
+              - 'terraform/modules/**'
+            prod:
+              - 'terraform/environments/prod/**'
+              - 'terraform/modules/**'
+
+  # ============================================================================
+  # JOB: plan-stage
+  # ----------------------------------------------------------------------------
+  # Runs on every PR that touches stage/ or shared modules/.
+  # Executes: fmt → init → validate → plan → post PR comment.
+  #
+  # terraform plan uses -detailed-exitcode:
+  #   exit 0  → no infrastructure changes  (state is up-to-date)
+  #   exit 1  → error                       (step fails, comment shows error)
+  #   exit 2  → changes present             (plan diff shown in PR comment)
+  #
+  # Concurrency: cancel-in-progress: true
+  #   Re-pushing to a PR branch cancels the in-flight plan for that branch.
+  #   This saves runner minutes without risking state corruption (plans are
+  #   read-only — they never write to GCS state).
+  # ============================================================================
+  plan-stage:
+    name: "Plan · stage"
+    needs: detect-changes
+    if: |
+      github.event_name == 'pull_request' &&
+      needs.detect-changes.outputs.stage == 'true'
+    runs-on: ubuntu-latest
+    environment: stage
+    concurrency:
+      group: plan-stage-${{ github.head_ref }}
+      cancel-in-progress: true
+    env:
+      TF_WORKING_DIR: terraform/environments/stage
+      # TF_VAR_ variables are passed directly to Terraform as input variables.
+      # They are never written to disk — cleaner and more secure than a tfvars file.
+      TF_VAR_project_id:           ${{ secrets.TF_PROJECT_ID }}
+      TF_VAR_node_service_account: ${{ secrets.TF_NODE_SERVICE_ACCOUNT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Workload Identity Federation: exchanges a short-lived GitHub OIDC token
+      # for a GCP access token.  No JSON key file is stored anywhere.
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account:            ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Setup Terraform ≥ 1.9
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      # ── Lint ─────────────────────────────────────────────────────────────
+      # continue-on-error: true — fmt failures are visible in the PR comment
+      # table but do not block the plan.  A formatting issue should not
+      # prevent engineers from seeing what Terraform will do.
+      - name: Terraform Format Check
+        id: fmt
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform fmt -check -recursive -diff -no-color
+        continue-on-error: true
+
+      # ── Init ─────────────────────────────────────────────────────────────
+      # Partial backend config — bucket and prefix are passed at runtime.
+      # This pattern keeps GCS bucket names and environment separation out
+      # of committed .tf files.
+      - name: Terraform Init
+        id: init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=stage/gke" \
+            -input=false \
+            -no-color
+
+      # ── Validate ─────────────────────────────────────────────────────────
+      - name: Terraform Validate
+        id: validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate -no-color
+
+      # ── Plan ─────────────────────────────────────────────────────────────
+      # stdout+stderr redirected to plan.txt so the comment step can read it.
+      # Using > file 2>&1 instead of tee to avoid PIPESTATUS complexity.
+      #
+      # -detailed-exitcode exit codes:
+      #   0 → no changes   → sets result=no-changes
+      #   1 → error        → sets result=failed, exits 1 (fails the step)
+      #   2 → has changes  → sets result=changes
+      #
+      # continue-on-error: true is set so the Post Comment step always runs
+      # even when plan returns exit 1.  The "Fail job" step below then
+      # enforces the failure after the comment is posted.
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -no-color \
+            -detailed-exitcode \
+            -out=tfplan.binary \
+            > plan.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+
+          if   [ $PLAN_EXIT -eq 0 ]; then echo "result=no-changes" >> $GITHUB_OUTPUT
+          elif [ $PLAN_EXIT -eq 2 ]; then echo "result=changes"    >> $GITHUB_OUTPUT
+          else                            echo "result=failed"     >> $GITHUB_OUTPUT
+          fi
+
+          # Exit 2 (changes present) is not an error — do not propagate it.
+          # Exit 1 (error) must propagate so continue-on-error captures it.
+          [ $PLAN_EXIT -eq 1 ] && exit 1 || exit 0
+        continue-on-error: true
+
+      # ── PR Comment ───────────────────────────────────────────────────────
+      # Deletes the previous plan comment for this environment (if any) then
+      # posts a new one.  One comment per environment per PR — no clutter.
+      #
+      # The body is built as a string array joined with \n to avoid the
+      # leading-whitespace bug that template literals inside indented JS
+      # functions produce (which breaks markdown table rendering).
+      - name: Post Plan Comment
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          ENV_NAME:  stage
+          PLAN_FILE: ${{ env.TF_WORKING_DIR }}/plan.txt
+        with:
+          script: |
+            const fs   = require('fs');
+            const path = require('path');
+
+            const ENV    = process.env.ENV_NAME;
+            const MARKER = `<!-- tf-plan-${ENV} -->`;
+
+            // Resolve plan.txt path from workspace root.
+            const planPath = path.join(
+              process.env.GITHUB_WORKSPACE,
+              process.env.PLAN_FILE
+            );
+
+            let planText = '_(plan output not available)_';
+            try { planText = fs.readFileSync(planPath, 'utf8'); } catch (_) {}
+
+            // Truncate if over GitHub comment size limit (~65 KB).
+            const MAX = 60_000;
+            if (planText.length > MAX) {
+              planText = planText.slice(0, MAX)
+                + '\n\n⚠️ _Output truncated — see Actions logs for the full plan._';
+            }
+
+            const icon = r => ({ success: '✅', failure: '❌' }[r] ?? '⚠️');
+            const fmt      = '${{ steps.fmt.outcome }}';
+            const init     = '${{ steps.init.outcome }}';
+            const validate = '${{ steps.validate.outcome }}';
+            const plan     = '${{ steps.plan.outcome }}';
+            const result   = '${{ steps.plan.outputs.result }}';
+
+            const headline =
+              result === 'no-changes' ? '✅ **No infrastructure changes.** State is up-to-date.' :
+              result === 'changes'    ? '📋 **Changes detected.** Review the diff below before merging.' :
+                                        '❌ **Plan failed.** See error output below.';
+
+            const lines = [
+              `## Terraform Plan · \`${ENV}\``,
+              '',
+              headline,
+              '',
+              '| Step | Status |',
+              '|---|---|',
+              `| \`fmt\`      | ${icon(fmt)} \`${fmt}\` |`,
+              `| \`init\`     | ${icon(init)} \`${init}\` |`,
+              `| \`validate\` | ${icon(validate)} \`${validate}\` |`,
+              `| \`plan\`     | ${icon(plan)} \`${plan}\` |`,
+              '',
+              '<details><summary>Plan output</summary>',
+              '',
+              '```',
+              planText,
+              '```',
+              '',
+              '</details>',
+              '',
+              `*Triggered by @${{ github.actor }} · commit \`${{ github.sha }}\`*`,
+              MARKER,
+            ];
+
+            const body = lines.join('\n');
+
+            // Delete any existing plan comment for this env from a prior push.
+            const { data: comments } = await github.rest.issues.listComments({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            for (const c of comments) {
+              if (c.user.type === 'Bot' && c.body.includes(MARKER)) {
+                await github.rest.issues.deleteComment({
+                  owner:      context.repo.owner,
+                  repo:       context.repo.repo,
+                  comment_id: c.id,
+                });
+              }
+            }
+
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      # Enforce job failure AFTER the comment is posted, so engineers always
+      # see the error output in the PR even when plan exits 1.
+      - name: Fail job if plan errored
+        if: steps.plan.outputs.result == 'failed'
+        run: |
+          echo "::error::Terraform plan failed for the stage environment. Check the PR comment for details."
+          exit 1
+
+  # ============================================================================
+  # JOB: plan-prod
+  # ----------------------------------------------------------------------------
+  # Identical to plan-stage but targets environments/prod.
+  # Uses environment: production so it reads from the production secret set.
+  # The PR comment includes a production warning banner.
+  # ============================================================================
+  plan-prod:
+    name: "Plan · prod"
+    needs: detect-changes
+    if: |
+      github.event_name == 'pull_request' &&
+      needs.detect-changes.outputs.prod == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: plan-prod-${{ github.head_ref }}
+      cancel-in-progress: true
+    env:
+      TF_WORKING_DIR: terraform/environments/prod
+      TF_VAR_project_id:           ${{ secrets.TF_PROJECT_ID }}
+      TF_VAR_node_service_account: ${{ secrets.TF_NODE_SERVICE_ACCOUNT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account:            ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Setup Terraform ≥ 1.9
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      - name: Terraform Format Check
+        id: fmt
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform fmt -check -recursive -diff -no-color
+        continue-on-error: true
+
+      - name: Terraform Init
+        id: init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=prod/gke" \
+            -input=false \
+            -no-color
+
+      - name: Terraform Validate
+        id: validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -no-color \
+            -detailed-exitcode \
+            -out=tfplan.binary \
+            > plan.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+
+          if   [ $PLAN_EXIT -eq 0 ]; then echo "result=no-changes" >> $GITHUB_OUTPUT
+          elif [ $PLAN_EXIT -eq 2 ]; then echo "result=changes"    >> $GITHUB_OUTPUT
+          else                            echo "result=failed"     >> $GITHUB_OUTPUT
+          fi
+
+          [ $PLAN_EXIT -eq 1 ] && exit 1 || exit 0
+        continue-on-error: true
+
+      - name: Post Plan Comment
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          ENV_NAME:  prod
+          PLAN_FILE: ${{ env.TF_WORKING_DIR }}/plan.txt
+        with:
+          script: |
+            const fs   = require('fs');
+            const path = require('path');
+
+            const ENV    = process.env.ENV_NAME;
+            const MARKER = `<!-- tf-plan-${ENV} -->`;
+
+            const planPath = path.join(
+              process.env.GITHUB_WORKSPACE,
+              process.env.PLAN_FILE
+            );
+
+            let planText = '_(plan output not available)_';
+            try { planText = fs.readFileSync(planPath, 'utf8'); } catch (_) {}
+
+            const MAX = 60_000;
+            if (planText.length > MAX) {
+              planText = planText.slice(0, MAX)
+                + '\n\n⚠️ _Output truncated — see Actions logs for the full plan._';
+            }
+
+            const icon = r => ({ success: '✅', failure: '❌' }[r] ?? '⚠️');
+            const fmt      = '${{ steps.fmt.outcome }}';
+            const init     = '${{ steps.init.outcome }}';
+            const validate = '${{ steps.validate.outcome }}';
+            const plan     = '${{ steps.plan.outcome }}';
+            const result   = '${{ steps.plan.outputs.result }}';
+
+            const headline =
+              result === 'no-changes' ? '✅ **No infrastructure changes.** State is up-to-date.' :
+              result === 'changes'    ? '📋 **Changes detected.** Review the diff below before merging.' :
+                                        '❌ **Plan failed.** See error output below.';
+
+            const lines = [
+              `## Terraform Plan · \`${ENV}\``,
+              '',
+              headline,
+              '',
+              '> ⚠️ **Production environment** — apply requires reviewer approval after merge.',
+              '',
+              '| Step | Status |',
+              '|---|---|',
+              `| \`fmt\`      | ${icon(fmt)} \`${fmt}\` |`,
+              `| \`init\`     | ${icon(init)} \`${init}\` |`,
+              `| \`validate\` | ${icon(validate)} \`${validate}\` |`,
+              `| \`plan\`     | ${icon(plan)} \`${plan}\` |`,
+              '',
+              '<details><summary>Plan output</summary>',
+              '',
+              '```',
+              planText,
+              '```',
+              '',
+              '</details>',
+              '',
+              `*Triggered by @${{ github.actor }} · commit \`${{ github.sha }}\`*`,
+              MARKER,
+            ];
+
+            const body = lines.join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            for (const c of comments) {
+              if (c.user.type === 'Bot' && c.body.includes(MARKER)) {
+                await github.rest.issues.deleteComment({
+                  owner:      context.repo.owner,
+                  repo:       context.repo.repo,
+                  comment_id: c.id,
+                });
+              }
+            }
+
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Fail job if plan errored
+        if: steps.plan.outputs.result == 'failed'
+        run: |
+          echo "::error::Terraform plan failed for the prod environment. Check the PR comment for details."
+          exit 1
+
+  # ============================================================================
+  # JOB: apply-stage
+  # ----------------------------------------------------------------------------
+  # Runs only on push to main (i.e. after a PR is merged).
+  # No approval gate — stage deploys automatically.
+  #
+  # Always runs a FRESH plan immediately before apply:
+  #   • The PR plan may be hours old by the time the merge lands.
+  #   • Another engineer may have applied a change to stage in the interim.
+  #   • Applying a stale plan binary is a known source of drift.
+  #
+  # -detailed-exitcode:
+  #   If the fresh plan shows no changes (exit 0), apply is skipped.
+  #   This handles the common case of a module refactor that is purely
+  #   cosmetic — no real diff, no apply, no unnecessary GKE API calls.
+  #
+  # Concurrency: cancel-in-progress: false
+  #   Apply jobs must never be cancelled mid-run — a partial apply
+  #   leaves infrastructure in an inconsistent state.  New apply
+  #   requests queue behind the running one.
+  # ============================================================================
+  apply-stage:
+    name: "Apply · stage"
+    needs: detect-changes
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.detect-changes.outputs.stage == 'true'
+    runs-on: ubuntu-latest
+    environment: stage
+    concurrency:
+      group: apply-stage
+      cancel-in-progress: false
+    env:
+      TF_WORKING_DIR: terraform/environments/stage
+      TF_VAR_project_id:           ${{ secrets.TF_PROJECT_ID }}
+      TF_VAR_node_service_account: ${{ secrets.TF_NODE_SERVICE_ACCOUNT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account:            ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Setup Terraform ≥ 1.9
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=stage/gke" \
+            -input=false \
+            -no-color
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate -no-color
+
+      # Fresh plan — always plan immediately before apply.
+      - name: Terraform Plan (pre-apply)
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -no-color \
+            -detailed-exitcode \
+            -out=tfplan.binary \
+            > plan.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+
+          if   [ $PLAN_EXIT -eq 0 ]; then echo "result=no-changes" >> $GITHUB_OUTPUT
+          elif [ $PLAN_EXIT -eq 2 ]; then echo "result=changes"    >> $GITHUB_OUTPUT
+          else
+            echo "result=failed" >> $GITHUB_OUTPUT
+            echo "::error::Terraform plan failed for stage during apply run. See logs above."
+            cat plan.txt
+            exit 1
+          fi
+
+      - name: No changes — skipping apply
+        if: steps.plan.outputs.result == 'no-changes'
+        run: |
+          echo "No infrastructure changes detected for stage environment."
+          echo "State is already up-to-date. Skipping apply."
+
+      - name: Terraform Apply
+        if: steps.plan.outputs.result == 'changes'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            tfplan.binary
+
+  # ============================================================================
+  # JOB: apply-prod
+  # ----------------------------------------------------------------------------
+  # Runs on push to main, AFTER apply-stage completes (or is skipped).
+  #
+  # The `environment: production` declaration is the ONLY human gate in the
+  # entire pipeline.  A reviewer designated in the GitHub Environment settings
+  # must click Approve before Terraform is allowed to run.
+  #
+  # Why needs.apply-stage.result == 'skipped' is required:
+  #   When only prod/ was changed (not stage/), apply-stage is skipped because
+  #   its `if` condition evaluates to false.  Without the 'skipped' clause,
+  #   apply-prod would never run when stage didn't change.
+  #
+  # Why stage must succeed (not just complete) before prod runs:
+  #   Stage is the canary.  If applying to stage fails, the same change
+  #   would likely fail on prod too — stopping here saves a production incident.
+  # ============================================================================
+  apply-prod:
+    name: "Apply · prod"
+    needs:
+      - detect-changes
+      - apply-stage
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.detect-changes.outputs.prod == 'true' &&
+      (needs.apply-stage.result == 'success' || needs.apply-stage.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: apply-prod
+      cancel-in-progress: false
+    env:
+      TF_WORKING_DIR: terraform/environments/prod
+      TF_VAR_project_id:           ${{ secrets.TF_PROJECT_ID }}
+      TF_VAR_node_service_account: ${{ secrets.TF_NODE_SERVICE_ACCOUNT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account:            ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Setup Terraform ≥ 1.9
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=prod/gke" \
+            -input=false \
+            -no-color
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate -no-color
+
+      # Fresh plan — always plan immediately before apply.
+      - name: Terraform Plan (pre-apply)
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -no-color \
+            -detailed-exitcode \
+            -out=tfplan.binary \
+            > plan.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+
+          if   [ $PLAN_EXIT -eq 0 ]; then echo "result=no-changes" >> $GITHUB_OUTPUT
+          elif [ $PLAN_EXIT -eq 2 ]; then echo "result=changes"    >> $GITHUB_OUTPUT
+          else
+            echo "result=failed" >> $GITHUB_OUTPUT
+            echo "::error::Terraform plan failed for prod during apply run. See logs above."
+            cat plan.txt
+            exit 1
+          fi
+
+      - name: No changes — skipping apply
+        if: steps.plan.outputs.result == 'no-changes'
+        run: |
+          echo "No infrastructure changes detected for prod environment."
+          echo "State is already up-to-date. Skipping apply."
+
+      - name: Terraform Apply
+        if: steps.plan.outputs.result == 'changes'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            tfplan.binary

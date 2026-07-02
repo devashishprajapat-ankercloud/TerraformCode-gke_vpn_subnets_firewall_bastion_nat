@@ -22,12 +22,12 @@ module "vpc" {
 
 # ------------------------------------------------------------------------------
 # Module: Subnets
-# GKE node subnet:    10.10.30.0/24  (maps to AWS private app subnet ap-south-1a)
-# Future-use subnet:  10.10.40.0/24  (maps to AWS private app subnet ap-south-1b)
+# GKE node subnet:    10.100.28.0/22  (1,022 IPs — room for autoscaling + future pools)
+# Future-use subnet:  10.100.40.0/24
 #
 # Secondary ranges on gke-nodes subnet:
-#   gke-pods:     10.100.0.0/16  (~65,536 pod IPs)
-#   gke-services: 10.101.0.0/20  (~4,096 service IPs)
+#   gke-pods:     10.101.0.0/16  (~65,536 pod IPs)
+#   gke-services: 10.102.0.0/20  (~4,096 service IPs)
 # ------------------------------------------------------------------------------
 module "subnets" {
   source = "../../modules/subnet"
@@ -58,7 +58,7 @@ module "subnets" {
       name                  = var.future_subnet_name
       region                = var.region
       cidr                  = var.future_subnet_cidr
-      description           = "Reserved subnet for future workloads (10.10.40.0/24)"
+      description           = "Reserved subnet for future workloads"
       private_google_access = true
       enable_flow_logs      = false
       secondary_ranges      = []

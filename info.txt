@@ -1,0 +1,1534 @@
+================================================================================
+ENGINEERING HANDOVER DOCUMENT
+ximkart GCP Infrastructure — Terraform & Networking Design
+Project: AWS ECS → GCP GKE Migration
+Region: asia-south1 (Mumbai)
+Environments: stage, production
+================================================================================
+
+
+================================================================================
+1. OVERALL ARCHITECTURE
+================================================================================
+
+RESOURCE FLOW
+─────────────
+
+GitHub Repository
+        │
+        │ terraform apply
+        ▼
+┌─────────────────────────────────────────────────────────┐
+│ GCP Project                                              │
+│                                                         │
+│  Step 1: VPC                                            │
+│  ─────────────────────────────────────────────────────  │
+│  google_compute_network "ximkart-prod-vpc"              │
+│  Custom-mode, REGIONAL routing, MTU 1460                │
+│  No auto-subnets — every subnet is explicit             │
+│          │                                              │
+│          │ vpc_id / vpc_name passed as input            │
+│          ▼                                              │
+│  Step 2: Subnets                                        │
+│  ─────────────────────────────────────────────────────  │
+│  google_compute_subnetwork "ximkart-prod-gke-nodes"     │
+│    Primary:   10.100.28.0/22                            │
+│    Secondary: gke-pods     10.101.0.0/16                │
+│    Secondary: gke-services 10.102.0.0/20                │
+│    Private Google Access: ON                            │
+│    Flow Logs: ON                                        │
+│                                                         │
+│  google_compute_subnetwork "ximkart-prod-reserved"      │
+│    Primary: 10.100.40.0/24                              │
+│    No secondary ranges                                  │
+│          │                                              │
+│          │ subnet self-link passed to NAT               │
+│          ▼                                              │
+│  Step 3: NAT                                            │
+│  ─────────────────────────────────────────────────────  │
+│  google_compute_router "ximkart-prod-router"            │
+│    BGP ASN 64514, asia-south1                           │
+│                                                         │
+│  google_compute_router_nat "ximkart-prod-nat"           │
+│    AUTO_ONLY IPs                                        │
+│    Scoped to GKE node subnet only                       │
+│    Dynamic port allocation ON                           │
+│          │                                              │
+│          │ (vpc_name passed to firewall)                │
+│          ▼                                              │
+│  Step 4: Firewall                                       │
+│  ─────────────────────────────────────────────────────  │
+│  8x google_compute_firewall                             │
+│  All target tag: ximkart-prod-gke-node                  │
+│  3 INGRESS allow, 3 EGRESS allow                        │
+│  1 INGRESS deny-all (priority 65534)                    │
+│          │                                              │
+│          │ subnet self-link + secondary range names     │
+│          ▼                                              │
+│  Step 5: GKE                                            │
+│  ─────────────────────────────────────────────────────  │
+│  google_container_cluster "ximkart-prod-gke"            │
+│    Private regional, 3 zones (a/b/c)                   │
+│    Dataplane V2 (eBPF/Cilium)                           │
+│    Workload Identity enabled                            │
+│    Control plane: 172.16.0.0/28                         │
+│                                                         │
+│  google_container_node_pool "system-pool"               │
+│    e2-standard-2, 1-3/zone, tainted                     │
+│                                                         │
+│  google_container_node_pool "general-pool"              │
+│    e2-standard-4, 2-10/zone, untainted                  │
+└─────────────────────────────────────────────────────────┘
+
+
+MODULE DEPENDENCY CHAIN
+───────────────────────
+
+module.vpc
+    └──► module.subnets        (needs vpc_id to attach subnets to the right VPC)
+              └──► module.nat  (needs subnet self-link to scope NAT to one subnet)
+    └──► module.firewall       (needs vpc_name to attach rules to the right VPC)
+              │
+              └──► module.gke  (depends_on [subnets, firewall])
+                               (needs subnet self-link for node placement)
+                               (needs secondary range names for pod/service IPs)
+
+
+WHY THIS CREATION ORDER IS MANDATORY
+─────────────────────────────────────
+
+VPC first:
+  Every other resource — subnets, firewall rules, Cloud Router — must reference
+  the VPC by name or self-link. You cannot create a subnet before its parent
+  network exists.
+
+Subnets before NAT:
+  The Cloud NAT config specifies which subnet to NAT with LIST_OF_SUBNETWORKS.
+  The NAT resource passes the subnet's self-link. That self-link does not exist
+  until the subnet is created.
+
+Subnets before GKE:
+  The GKE cluster must be told which subnet to place nodes in (subnetwork) and
+  which secondary ranges to use for pods and services. These are properties of
+  the subnet resource.
+
+Firewall before GKE:
+  GKE performs a pre-flight check during cluster creation. If the required
+  firewall rules (master-to-nodes, nodes-to-master) do not exist at cluster
+  creation time, the cluster enters a degraded state. The
+  depends_on = [module.firewall] enforces this.
+
+  Terraform builds a dependency graph from resource references. Most ordering
+  happens automatically because outputs from one module are passed as inputs to
+  the next. The explicit depends_on on the GKE module is needed only for the
+  firewall dependency, where no output is passed — the firewall rules target a
+  tag on nodes rather than referencing the cluster directly, so Terraform cannot
+  infer the dependency.
+
+
+================================================================================
+2. AWS TO GCP MAPPING
+================================================================================
+
+COMPLETE RESOURCE MAPPING
+──────────────────────────
+
+AWS Resource              | AWS Value                    | GCP Resource                  | GCP Value                        | Why This GCP Service
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+VPC                       | STPL-PROD-VPC 10.10.0.0/16   | google_compute_network        | ximkart-prod-vpc 10.100.0.0/16   | GCP VPC is the direct equivalent — global resource, custom-mode for explicit subnet control
+Private Subnet 1a         | 10.10.30.0/24 ap-south-1a    | google_compute_subnetwork     | ximkart-prod-gke-nodes /22       | GCP subnets are regional (not per-AZ), one subnet covers all three zones
+Private Subnet 1b         | 10.10.40.0/24 ap-south-1b    | google_compute_subnetwork     | ximkart-prod-reserved /24        | Reserved for future workloads, mirrors the second private subnet
+NAT Gateway               | Shared in 10.10.10.0/24      | google_compute_router_nat     | ximkart-prod-nat (no subnet)     | Cloud NAT replaces NAT Gateway — no route tables needed, managed by Google
+Route Table (private)     | Points 0.0.0.0/0 to NAT GW   | Automatic                     | Not needed                       | Cloud NAT integrates with Cloud Router, no explicit routing resource
+Internet Gateway          | Attached to VPC              | Not needed                    | Not needed                       | GCP VPCs have internet access via default routes; NAT handles private nodes
+Security Group            | Per-ENI, stateful            | google_compute_firewall       | 8 tag-based rules                | GCP firewall rules are VPC-scoped and tag-targeted — cleaner than per-instance SGs
+ECS Cluster sl-api-prod   | EC2 Launch Type              | google_container_node_pool    | general-pool                     | GKE node pool replaces the EC2 capacity behind ECS
+ECS Cluster sl-app-prod   | EC2 Launch Type              | google_container_node_pool    | general-pool                     | Same node pool hosts both migrated workloads
+ECS Task Definition       | Container spec               | Kubernetes Deployment         | (app-layer, not in Terraform)    | Kubernetes Deployment replaces ECS task definitions
+ECS Service               | Desired count, LB target     | Kubernetes Service            | (app-layer)                      | Kubernetes Service replaces ECS service + target group
+IAM Role for Tasks        | Task execution role          | workload_identity_config      | project.svc.id.goog              | Workload Identity replaces IRSA — K8s SA impersonates GCP SA, no key files
+ALB / Target Group        | Layer-7 load balancer        | GKE Ingress / Gateway API     | (app-layer)                      | GKE manages GCP load balancers from Kubernetes Ingress objects
+CloudWatch Logs           | Log groups                   | Cloud Logging                 | Enabled on cluster               | Managed logging, no agent needed on COS nodes
+CloudWatch Metrics        | Namespaces                   | Cloud Monitoring              | + Managed Prometheus             | Drop-in for CloudWatch metrics + Prometheus scraping
+
+
+ECS → GKE MAPPING IN DETAIL
+────────────────────────────
+
+In AWS ECS with EC2 launch type, tasks run as containers on EC2 instances
+registered to an ECS cluster. The ECS scheduler places tasks on instances with
+available capacity. Task networking uses the VPC CNI (one ENI per task). Task
+IAM uses a task execution role.
+
+In GKE, workloads run as Kubernetes Pods on GKE node VMs. The Kubernetes
+scheduler places pods on nodes based on resource requests and node affinity.
+Pod networking uses VPC-native alias IPs (one IP per pod from the secondary
+range, not a separate ENI). Pod IAM uses Workload Identity.
+
+What stays the same:
+  Container image format, the containerised workloads themselves, health check
+  concepts, horizontal scaling, and the ability to run multiple services on
+  shared nodes.
+
+Why GKE over Cloud Run:
+  The workloads are Java/Spring Boot APIs migrated from ECS EC2. They likely
+  use significant memory and may have stateful characteristics requiring
+  persistent volumes, complex networking, or advanced scheduling. GKE gives the
+  most control and the closest operational model to ECS EC2.
+
+
+NAT GATEWAY → CLOUD NAT MAPPING
+────────────────────────────────
+
+Property            | AWS NAT Gateway                       | GCP Cloud NAT
+──────────────────────────────────────────────────────────────────────────────
+Location            | Lives in a public subnet              | Regional — no subnet needed
+Routing             | Route table: 0.0.0.0/0 → NAT GW ID   | Automatic — attached to Cloud Router
+IP management       | Requires an Elastic IP allocation     | AUTO_ONLY — Google assigns ephemeral IPs
+Scope               | Per-AZ (need one per AZ for HA)       | Regional — one NAT covers all zones
+Port allocation     | Fixed (64,512 ports per IP)           | Dynamic (enable_dynamic_port_allocation)
+HA                  | Managed within AZ, need multiple      | Fully managed by Google, single NAT is regional HA
+
+Critical difference:
+  AWS requires a NAT Gateway per availability zone for high availability.
+  GCP Cloud NAT is inherently regional and serves all zones from a single
+  configuration. This eliminates per-zone route table management.
+
+
+================================================================================
+3. FULL IP ADDRESS PLAN
+================================================================================
+
+COMPLETE CIDR TABLE
+───────────────────
+
+PRODUCTION ENVIRONMENT
+──────────────────────────────────────────────────────────────────────────────
+VPC                  10.100.0.0/16      65,534 usable IPs
+  Node Subnet        10.100.28.0/22      1,022 usable IPs  ◄─ inside VPC
+  Reserved Subnet    10.100.40.0/24        254 usable IPs  ◄─ inside VPC
+Pod Range           10.101.0.0/16      65,536 usable IPs  ◄─ secondary, NOT inside VPC primary
+Service Range       10.102.0.0/20       4,096 usable IPs  ◄─ secondary, NOT inside VPC primary
+Control Plane       172.16.0.0/28          16 IPs          ◄─ Google-managed, RFC 1918 separate
+
+STAGE ENVIRONMENT
+──────────────────────────────────────────────────────────────────────────────
+VPC                  10.200.0.0/16      65,534 usable IPs
+  Node Subnet        10.200.28.0/22      1,022 usable IPs
+  Reserved Subnet    10.200.40.0/24        254 usable IPs
+Pod Range           10.201.0.0/16      65,536 usable IPs
+Service Range       10.202.0.0/20       4,096 usable IPs
+Control Plane       172.16.1.0/28          16 IPs
+
+AWS (reference — must not overlap)
+──────────────────────────────────────────────────────────────────────────────
+Prod VPC             10.10.0.0/16
+Stage VPC            10.20.0.0/16
+
+
+EVERY CIDR EXPLAINED
+─────────────────────
+
+Production VPC — 10.100.0.0/16
+  Container for all production GCP networking. Holds the node subnet and
+  reserved subnet as primary ranges. The 10.100.x.x block was chosen
+  specifically to differ from AWS prod VPC (10.10.0.0/16) and stage VPC
+  (10.20.0.0/16), satisfying the client's cross-cloud non-overlap requirement.
+  No mathematical overlap: 10.10.x, 10.20.x, 10.100.x, and 10.200.x are four
+  entirely separate /16 blocks.
+
+Production Node Subnet — 10.100.28.0/22
+  Where GKE node VMs get their primary IPs. Every worker node consumes one IP
+  from this range. The /22 was chosen over /24 because GCP subnet primary CIDRs
+  cannot be expanded after GKE nodes are running in them. A /24 gives 254 IPs,
+  which covers today's maximum of 39 nodes plus surge (52 IPs worst-case) but
+  leaves no room for additional node pools without a full cluster recreation
+  event. A /22 gives 1,022 IPs — 19x current worst-case. The range
+  10.100.28.0–10.100.31.255 sits inside the VPC /16 and ends before the
+  reserved subnet at 10.100.40.0. No overlap.
+
+Production Reserved Subnet — 10.100.40.0/24
+  Not currently used by GKE. Reserved for future workloads — internal tooling,
+  databases, monitoring agents, or a second cluster. The .40.0/24 offset puts
+  a gap between it and the node subnet /22 end (.31.255). No overlap.
+
+Production Pod Range — 10.101.0.0/16
+  A GKE secondary IP range attached to the node subnet. Every Kubernetes Pod
+  gets one IP from this range. The /16 gives 65,536 pod IPs. With max 39 nodes
+  at 110 pods/node, maximum pod count is 4,290 — roughly 1/15th of available
+  range. CRITICAL RULE: The pod range must not overlap with the VPC primary
+  CIDR (10.100.0.0/16). Range 10.101.0.0/16 starts exactly one /16 above the
+  VPC. 10.100.0.0–10.100.255.255 and 10.101.0.0–10.101.255.255 are adjacent,
+  non-overlapping blocks.
+
+Production Service Range — 10.102.0.0/20
+  The CIDR from which Kubernetes assigns ClusterIP addresses to Services. A /20
+  gives 4,096 IPs — more than enough for hundreds of microservices. ClusterIP
+  addresses are virtual IPs maintained by Cilium (Dataplane V2). They are never
+  assigned to VMs and never appear as real GCP IPs, but GKE requires the range
+  at cluster creation and it must not overlap anything else.
+
+Production Control Plane — 172.16.0.0/28
+  The CIDR of Google's managed control plane network. GKE creates a completely
+  separate Google-managed VPC for the control plane and peers it with your VPC
+  using this CIDR. Must be a /28 and must not overlap anything in your VPC.
+  Sits in RFC 1918 space entirely outside the 10.x.x.x ranges. Stage uses
+  172.16.1.0/28 (the next /28 block) — non-overlapping.
+
+Stage CIDRs:
+  Stage mirrors the prod design with a 10x offset (.100.x → .200.x, .101.x →
+  .201.x, .102.x → .202.x). This makes environments visually distinguishable —
+  if you see 10.200.x.x you know immediately it is stage. Stage and prod share
+  no IP address space, enabling future inter-environment VPC peering or shared
+  VPN without routing conflicts.
+
+
+ZERO-OVERLAP PROOF
+──────────────────
+
+Range                First address     Last address      Overlaps anything?
+─────────────────────────────────────────────────────────────────────────────
+10.10.0.0/16         10.10.0.0         10.10.255.255     No
+10.20.0.0/16         10.20.0.0         10.20.255.255     No
+10.100.0.0/16        10.100.0.0        10.100.255.255    No
+10.100.28.0/22       10.100.28.0       10.100.31.255     Contained within /16 ✓
+10.100.40.0/24       10.100.40.0       10.100.40.255     Contained within /16 ✓
+10.101.0.0/16        10.101.0.0        10.101.255.255    No (adjacent to /16, not inside)
+10.102.0.0/20        10.102.0.0        10.102.15.255     No
+172.16.0.0/28        172.16.0.0        172.16.0.15       No (different RFC 1918 block)
+172.16.1.0/28        172.16.1.0        172.16.1.15       No
+10.200.0.0/16        10.200.0.0        10.200.255.255    No
+10.200.28.0/22       10.200.28.0       10.200.31.255     Contained within /16 ✓
+10.200.40.0/24       10.200.40.0       10.200.40.255     Contained within /16 ✓
+10.201.0.0/16        10.201.0.0        10.201.255.255    No
+10.202.0.0/20        10.202.0.0        10.202.15.255     No
+
+
+================================================================================
+4. GKE NETWORKING
+================================================================================
+
+VPC-NATIVE NETWORKING (ALIAS IPs)
+───────────────────────────────────
+
+In traditional Kubernetes networking (routes-based), each node is assigned a
+CIDR block for pods and GKE installs a static route in the VPC for each node.
+This breaks down past ~1,000 nodes (GCP's maximum route count per VPC) and does
+not support network policies.
+
+VPC-native networking assigns each node a secondary IP range — a slice of the
+pod CIDR — directly as an alias on the node's network interface. Pods get IPs
+from this alias range. Because the pod IPs are registered as alias IPs on the
+VM's NIC, traffic can be routed directly to any pod from anywhere in the VPC
+without static routes. The VPC data plane handles forwarding natively.
+
+Why this matters:
+  - Pod-to-pod traffic across nodes never leaves the VPC — routed internally
+    by GCP's network fabric, not by iptables on the nodes
+  - Network policies work (eBPF can match on real pod IPs)
+  - Required for Dataplane V2 (Cilium)
+  - Required for GKE-managed load balancers to health-check pods directly
+
+
+ALIAS IP RANGE ALLOCATION
+──────────────────────────
+
+When a node joins the cluster, GKE allocates a block from the pod secondary
+range (10.101.0.0/16) to that node. The block size is determined by
+max-pods-per-node (110 by default for e2-standard-4). GKE rounds up to the
+nearest power of 2, so each node gets a /25 (128 addresses). Pods on that node
+get IPs from their node's /25 slice. The node itself retains its primary IP
+from the node subnet (10.100.28.0/22).
+
+
+TRAFFIC FLOW DETAILS
+──────────────────────
+
+Pod → Pod (same node):
+  Traffic stays entirely within the node VM. Cilium eBPF intercepts the packet
+  and delivers it directly to the destination pod's veth interface. No network
+  hop, no GCP routing involved.
+
+Pod → Pod (different node):
+  Pod A (10.101.0.5, node 10.100.28.10)
+    → Cilium eBPF selects next-hop = destination node primary IP
+    → Packet leaves node NIC with dst=10.101.1.5 (pod B's IP)
+    → GCP VPC sees dst=10.101.1.5, knows it is an alias IP on node 10.100.28.11
+    → Routes directly to node 10.100.28.11
+    → Cilium on receiving node delivers to Pod B
+  No iptables DNAT. No tunnel. No overlay. Native GCP routing.
+
+Pod → Service (ClusterIP):
+  Pod A → Service VIP (10.102.0.50:80)
+    → Cilium eBPF intercepts before packet leaves pod
+    → Performs load balancing selection (picks one endpoint pod)
+    → Rewrites dst to selected pod IP (10.101.2.30:8080)
+    → Delivers via pod-to-pod path above
+  Translation happens in the eBPF layer, not in iptables.
+
+Pod → Internet:
+  Pod A (10.101.0.5) → dst=203.0.113.1 (external)
+    → Packet leaves pod to node
+    → Exits node NIC (node IP: 10.100.28.x)
+    → Firewall rule 7 (nodes-internet-egress): ALLOW TCP 80/443
+    → Cloud NAT translates src from 10.100.28.x to ephemeral public IP
+    → Exits to internet
+
+Pod → Google APIs (Private Google Access):
+  Pod A → dst=storage.googleapis.com (resolves to 199.36.153.4/30)
+    → Node subnet has private_ip_google_access = true
+    → Traffic routed to Google's private API endpoint via Google's internal network
+    → Firewall rule 6 (nodes-to-google-apis): ALLOW TCP 443
+    → Reaches Google APIs without touching the public internet
+  Works even if internet egress (rule 7) is removed.
+
+Pod → AWS (Future VPN Scenario):
+  Pod A (10.101.0.5) → dst=10.10.30.50 (AWS private IP)
+    → Exits node
+    → Cloud Router has BGP session to AWS VPN endpoint
+    → BGP advertises AWS VPC CIDRs (10.10.0.0/16) as reachable via Cloud Router
+    → Traffic routed through Cloud VPN tunnel to AWS VPN Gateway
+    → AWS VGW delivers to 10.10.30.50
+  This is why CIDR design matters: 10.100.0.0/16 (GCP) and 10.10.0.0/16 (AWS)
+  do not overlap, so BGP can advertise both routes unambiguously.
+
+
+================================================================================
+5. NODE POOL DESIGN
+================================================================================
+
+WHY TWO NODE POOLS
+───────────────────
+
+A single pool would allow application pods to consume all available memory on
+a node, starving system pods like CoreDNS and metrics-server. When a system pod
+cannot be scheduled, DNS lookups start failing, node metrics disappear, and
+workloads become unreachable. Two pools with a taint on the system pool prevent
+this entirely.
+
+
+SYSTEM POOL (system-pool)
+──────────────────────────
+
+Machine type:  e2-standard-2 (2 vCPU, 8 GB RAM)
+Scale:         1-3 nodes per zone (3-9 total across 3 zones)
+Taint:         node-role/system=true:NoSchedule
+Tags:          ximkart-prod-gke-node, gke-node, gke-system-pool
+
+The taint means no pod will be scheduled here unless it has a matching
+toleration in its pod spec. GKE automatically adds tolerations to system pods
+(CoreDNS, kube-proxy, metrics-server, GKE node agent). Application pods do not
+have this toleration and will never land on this pool.
+
+Minimum of 1 node per zone (3 total) ensures system pods are always schedulable
+across all three zones — critical for CoreDNS which must be available in every
+zone to avoid DNS failures during a zonal outage.
+
+Upgrade strategy: max_surge=1, max_unavailable=0
+  During upgrade, GKE adds one extra node, drains the old node, then removes it.
+  Zero nodes are unavailable at any point.
+
+
+APPLICATION POOL (general-pool)
+────────────────────────────────
+
+Machine type (prod):   e2-standard-4 (4 vCPU, 16 GB RAM)
+Machine type (stage):  e2-standard-2 (2 vCPU, 8 GB RAM)
+Scale (prod):          2-10 nodes per zone (6-30 total)
+Scale (stage):         1-3 nodes per zone (3-9 total)
+No taint — accepts all pods without specific anti-affinity rules
+
+The e2-standard-4 was chosen to match the original ECS EC2 sizing for the
+Java/Spring Boot services. These workloads typically need 2-4 GB RAM per JVM
+instance and 1-2 vCPUs. A 16 GB node can run 4-6 such instances, matching
+ECS bin-packing behaviour.
+
+Minimum of 2 nodes per zone (6 total) ensures zero-downtime rolling deployments.
+
+Maximum of 10 per zone (30 total) is the autoscaling ceiling. The cluster
+autoscaler scales up when pending pods cannot be scheduled, and scales down
+by terminating underutilised nodes after a 10-minute cooldown.
+
+Upgrade strategy: max_surge=2, max_unavailable=0
+  Two extra nodes during upgrades, allowing faster parallel draining without
+  reducing available capacity.
+
+Location policy: BALANCED
+  Autoscaler tries to maintain equal node counts across all three zones.
+
+
+MACHINE TYPE RATIONALE
+───────────────────────
+
+e2-standard is GCP's cost-optimised general-purpose series, running on variable
+CPU platforms (up to 5.1 GHz). For Java workloads that benefit from burst CPU
+(JVM startup, GC) but run at moderate steady-state CPU, the e2 series provides
+better cost efficiency than n2 or c2. If workloads are CPU-intensive or have
+strict latency requirements, n2-standard-4 would be the next upgrade — same
+memory, consistently higher and more predictable CPU performance.
+
+
+================================================================================
+6. FIREWALL DESIGN
+================================================================================
+
+All 8 rules target the network tag ximkart-prod-gke-node. GKE automatically
+applies this tag to every node VM in the cluster via node_config.tags.
+
+
+RULE 1 — master-to-nodes (INGRESS, priority 1000)
+──────────────────────────────────────────────────
+Source:       172.16.0.0/28 (control plane CIDR)
+Target tag:   ximkart-prod-gke-node
+Ports:        TCP 443, 8443, 9443, 10250, 15017
+
+Port purposes:
+  443:   HTTPS to API server webhook interceptors on nodes
+  8443:  Alternate webhook port (some admission controllers)
+  9443:  Webhook port (e.g., Istio)
+  10250: kubelet API — control plane checks pod health, kubectl exec, logs
+  15017: Istio/Envoy webhook (for future service mesh)
+
+What fails if removed:
+  Control plane cannot reach kubelets. kubectl logs, exec, port-forward all stop
+  working. Pod health checks fail. Rolling deployments stall.
+
+
+RULE 2 — nodes-to-nodes (INGRESS, priority 1000)
+──────────────────────────────────────────────────
+Source:       10.100.28.0/22 (node subnet)
+Target tag:   ximkart-prod-gke-node
+Protocols:    TCP all, UDP all, ICMP
+
+Purpose:
+  Nodes communicate with each other for DaemonSet traffic, kube-proxy sync,
+  and Cilium peer communication. In a 3-zone regional cluster, a pod on a node
+  in asia-south1-a may receive traffic from a node in asia-south1-b.
+
+What fails if removed:
+  Cross-node pod-to-pod communication breaks. DaemonSets that use node-local
+  communication fail. Cilium agent health checks between nodes fail.
+
+
+RULE 3 — pods-to-pods (INGRESS, priority 1000)
+────────────────────────────────────────────────
+Source:       10.101.0.0/16 (pod secondary range)
+Target tag:   ximkart-prod-gke-node
+Protocols:    TCP all, UDP all, ICMP
+
+Purpose:
+  Pod-to-pod traffic enters a node's NIC as traffic originating from the pod
+  secondary range. Even though VPC-native routing handles pod IPs directly, the
+  GCP firewall still checks the source IP of the packet as it enters the node's
+  NIC. Without this rule, packets from pods on other nodes hit the NIC and are
+  blocked by the deny-all.
+
+What fails if removed:
+  ALL cross-node pod-to-pod communication breaks. Kubernetes Services backed by
+  pods on different nodes stop working. The entire cluster becomes inoperable
+  for distributed workloads — the most impactful rule to lose.
+
+
+RULE 4 — allow-health-checks (INGRESS, priority 1000)
+───────────────────────────────────────────────────────
+Source:       35.191.0.0/16, 130.211.0.0/22 (Google LB health check ranges)
+Target tag:   ximkart-prod-gke-node
+Ports:        TCP all
+
+Purpose:
+  When a Service is exposed via a GCP Load Balancer, Google's LB infrastructure
+  probes node health check ports. These probes originate from Google's fixed
+  IP ranges.
+
+What fails if removed:
+  Load Balancer health checks fail. LB marks all nodes as unhealthy and stops
+  sending traffic. All externally-exposed services become unreachable even
+  though pods are running fine. Silent failure — pods healthy, no external
+  traffic reaches the cluster.
+
+
+RULE 5 — nodes-to-master (EGRESS, priority 1000)
+──────────────────────────────────────────────────
+Destination:  172.16.0.0/28 (control plane CIDR)
+Target tag:   ximkart-prod-gke-node
+Ports:        TCP 443, 10250
+
+Purpose:
+  Nodes must contact the API server to: register themselves at startup, report
+  node status and resource availability, receive pod scheduling decisions, push
+  kubelet metrics and events.
+
+What fails if removed:
+  Nodes cannot join the cluster. Existing nodes become NotReady as they cannot
+  renew their node lease. New pods cannot be scheduled.
+
+
+RULE 6 — nodes-to-google-apis (EGRESS, priority 1000)
+───────────────────────────────────────────────────────
+Destination:  199.36.153.4/30, 199.36.153.8/30, 34.126.0.0/18
+Ports:        TCP 443
+
+Purpose:
+  Virtual IP ranges for Private Google Access. Traffic to Cloud Logging, Cloud
+  Monitoring, Artifact Registry, GCS, and other Google APIs is routed to these
+  IPs and stays within Google's network without touching the public internet.
+
+What fails if removed:
+  Nodes cannot push logs to Cloud Logging. Metrics stop flowing. Image pulls
+  from Artifact Registry fail. The cluster goes effectively blind from an
+  observability perspective.
+
+
+RULE 7 — nodes-internet-egress (EGRESS, priority 1100)
+────────────────────────────────────────────────────────
+Destination:  0.0.0.0/0
+Ports:        TCP 80, 443
+Priority:     1100 (lower than rule 6 at 1000)
+
+Purpose:
+  Allows nodes to pull container images from Docker Hub, GitHub Container
+  Registry, or any public registry over the internet via Cloud NAT. Also allows
+  outbound HTTPS to external APIs. The lower priority means rule 6 is evaluated
+  first — if destination is a Google API, rule 6 matches and traffic goes via
+  Private Google Access, not via Cloud NAT.
+
+What fails if removed:
+  Image pulls from public registries fail. Workloads calling external APIs
+  cannot reach them.
+
+
+RULE 8 — deny-all-ingress (INGRESS, priority 65534)
+─────────────────────────────────────────────────────
+Source:   0.0.0.0/0
+Action:   DENY ALL protocols
+Priority: 65534 (last to be evaluated)
+
+Purpose:
+  Explicit default-deny with log_config { metadata = "INCLUDE_ALL_METADATA" }.
+  Every denied packet is logged to Cloud Logging with full metadata (source IP,
+  destination IP, port, protocol, node VM). Without this explicit rule, denied
+  traffic produces no log entries and you have no visibility into unexpected
+  access attempts.
+
+What fails if removed:
+  Nothing breaks — GCP's implicit deny still blocks unmatched traffic. But you
+  lose audit logging of all attempted unauthorised access to your nodes.
+
+
+================================================================================
+7. CLOUD NAT DESIGN
+================================================================================
+
+WHY CLOUD ROUTER IS REQUIRED
+─────────────────────────────
+
+Cloud NAT is not a standalone resource — it is a feature configured on a Cloud
+Router. A Cloud Router is a distributed BGP routing service that runs on
+Google's network. It handles:
+
+  1. The NAT translation state tables (for Cloud NAT)
+  2. BGP session management (for future Cloud VPN or Interconnect)
+  3. Route propagation (for dynamic routing)
+
+Cloud NAT uses the Cloud Router as its control plane. The BGP ASN (64514) is
+in the private-use range (64512-65534) and is only significant if you later
+establish BGP sessions with an on-premises network.
+
+
+WHY NAT IS SCOPED TO LIST_OF_SUBNETWORKS
+──────────────────────────────────────────
+
+Configuration:
+  source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
+  nat_subnetworks = [{
+    name = module.subnets.subnet_ids["ximkart-prod-gke-nodes"]
+    source_ip_ranges_to_nat = ["ALL_IP_RANGES"]
+  }]
+
+The alternative ALL_SUBNETWORKS_ALL_IP_RANGES NATts every subnet in the VPC.
+This is simpler but means any future subnet added would automatically get
+outbound internet access without an explicit decision. Scoped NAT means you
+actively opt subnets in to internet egress. The reserved subnet (10.100.40.0/24)
+currently has no NAT and no internet access — intentionally.
+
+
+OUTBOUND TRAFFIC FLOW
+──────────────────────
+
+Pod sends packet to 8.8.8.8:443
+    │
+    ▼
+Packet arrives at node NIC (src: 10.101.x.x pod IP)
+    │
+    ▼
+eBPF Cilium rewrites src to node primary IP (10.100.28.x)
+    │
+    ▼
+Packet hits GCP VPC egress
+    │
+    ▼
+Firewall rule 7 evaluated: dst=8.8.8.8, port=443 → ALLOW
+    │
+    ▼
+Cloud Router/NAT sees packet from 10.100.28.x (within scoped subnet)
+    │
+    ▼
+NAT allocates ephemeral public IP, translates src=10.100.28.x → EPHEMERAL_IP
+Creates port-mapped state entry for return traffic
+    │
+    ▼
+Packet sent to internet
+    │
+    ▼ (return path)
+Response arrives dst=EPHEMERAL_IP
+    │
+    ▼
+Cloud NAT matches state entry, translates dst back to 10.100.28.x
+    │
+    ▼
+Delivered to node, eBPF delivers to pod
+
+Dynamic port allocation: Each node gets at least min_ports_per_vm=64 ports, but
+with enable_dynamic_port_allocation=true, nodes can borrow ports beyond this
+minimum. Prevents port exhaustion during traffic spikes.
+
+
+================================================================================
+8. SECURITY DESIGN
+================================================================================
+
+PRIVATE GKE CLUSTER
+─────────────────────
+
+enable_private_nodes = true
+  Every GKE node VM is created with only an internal IP address. No node is
+  directly reachable from the internet. An attacker who discovers a node's IP
+  cannot reach it — the IP is not routable outside the VPC.
+
+enable_private_endpoint = false
+  The Kubernetes API server (kubectl target) has a public endpoint managed by
+  Google. Protected by two controls: Google's mutual TLS and
+  master_authorized_networks (CIDR allowlist). This is the recommended
+  production setting — a fully private endpoint would require a bastion host
+  or VPN for every developer and CI/CD system that needs kubectl.
+
+
+MASTER AUTHORIZED NETWORKS
+────────────────────────────
+
+master_authorized_networks = [{
+  cidr_block   = "10.100.0.0/16"
+  display_name = "prod-vpc"
+}]
+
+Only traffic from within the production VPC can reach the Kubernetes API server.
+This means:
+  - Engineers working from laptops cannot run kubectl directly — they need VPN
+    that routes through the VPC, or use Cloud Shell
+  - CI/CD runners (GitHub Actions) do not need kubectl access — Terraform
+    authenticates to GCP APIs, not to the Kubernetes API
+  - If direct kubectl access is needed from outside, a bastion host or IAP
+    tunnel can be added by extending master_authorized_networks
+
+
+WORKLOAD IDENTITY
+──────────────────
+
+Traditional GKE deployments gave each node VM a GCP service account. Any pod
+on that node could impersonate that service account by calling the instance
+metadata endpoint. This is a significant blast radius — one compromised pod =
+all pods on all nodes can access all GCP APIs the SA has access to.
+
+Workload Identity replaces this with pod-level bindings:
+  Kubernetes ServiceAccount "api-sa" in namespace "api"
+    bound to →
+  GCP Service Account "api-sa@project.iam.gserviceaccount.com"
+    via →
+  IAM binding: roles/iam.workloadIdentityUser
+    for principal: serviceAccount:project.svc.id.goog[api/api-sa]
+
+The node SA (ximkart-prod-gke-nodes) has only logging/monitoring/registry
+access. Pods cannot elevate beyond their Kubernetes ServiceAccount's GCP
+binding. workload_metadata_config.mode = "GKE_METADATA" blocks pods from
+accessing the node's raw metadata endpoint.
+
+
+SHIELDED NODES
+───────────────
+
+shielded_instance_config {
+  enable_secure_boot          = true
+  enable_integrity_monitoring = true
+}
+
+Secure Boot:
+  Verifies the cryptographic signature of every component in the boot chain —
+  UEFI firmware, bootloader, kernel, kernel modules. If any component has been
+  tampered with, secure boot prevents the node from starting.
+
+Integrity Monitoring:
+  Measures the boot sequence and stores a known-good baseline. If subsequent
+  boots deviate, an alert is generated in Cloud Monitoring. Detects bootkit
+  persistence — an attacker who survives a node restart.
+
+
+DELETION PROTECTION
+─────────────────────
+
+deletion_protection = true  (prod)
+deletion_protection = false (stage)
+
+With deletion_protection = true, running terraform destroy on the production
+cluster produces an error before any GCP API call is made. To delete the cluster,
+an engineer must:
+  1. Change the variable to false
+  2. Open and merge a PR (which goes through plan review and approval)
+  3. Then run destroy
+
+This makes accidental cluster deletion a multi-step human process.
+
+
+SECURITY POSTURE
+─────────────────
+
+security_posture_config {
+  mode               = "BASIC"
+  vulnerability_mode = "VULNERABILITY_BASIC"
+}
+
+GKE's Security Posture scanner runs continuous analysis of:
+  - Workload configurations (privilege escalation, hostPath mounts, containers
+    running as root)
+  - Container images (checking against known CVE databases)
+
+Results are surfaced in the GKE Security Posture dashboard in the GCP console.
+BASIC mode is included in GKE Standard pricing at no extra cost.
+
+
+================================================================================
+9. TERRAFORM DESIGN
+================================================================================
+
+MODULE STRUCTURE
+─────────────────
+
+terraform/
+├── modules/           ← reusable, environment-agnostic
+│   ├── vpc/
+│   ├── subnet/
+│   ├── nat/
+│   ├── firewall/
+│   └── gke/
+└── environments/      ← environment-specific wiring
+    ├── prod/
+    └── stage/
+
+The modules take variables in and expose outputs. They contain no
+environment-specific values. Environment directories are the Terraform working
+directories — you always run terraform init/plan/apply from inside one of these
+directories, never from a module directory.
+
+
+MODULE: vpc
+────────────
+
+Creates:      google_compute_network
+Key settings:
+  auto_create_subnetworks = false
+    Custom mode. Without this, GCP would auto-create subnets in every region,
+    consuming CIDRs you did not choose.
+  routing_mode = "REGIONAL"
+    BGP route advertisement stays within asia-south1.
+  delete_default_routes_on_create = false
+    Keeps GCP's default internet route. This route is needed for Cloud NAT.
+  mtu = 1460
+    GCP standard. Do not change for GKE.
+Outputs:      vpc_name, vpc_id (self-link)
+
+
+MODULE: subnet
+───────────────
+
+Creates:      google_compute_subnetwork via for_each
+Input:        A list of subnet objects (name, region, CIDR, secondary ranges,
+              flow log settings)
+
+The for_each pattern means adding a third subnet later requires only adding a
+new entry to the subnets list — no change to the module.
+
+Dynamic blocks:
+  dynamic "secondary_ip_range"
+    Iterates the secondary_ranges list on each subnet definition. If empty
+    (reserved subnet), no secondary ranges created.
+  dynamic "log_config"
+    Only created if enable_flow_logs = true. Avoids Terraform diff on subnets
+    that do not need flow logs.
+
+Outputs:      subnet_ids — a map of subnet_name → subnet self-link
+
+
+MODULE: nat
+────────────
+
+Creates:      google_compute_router + google_compute_router_nat
+Key variables:
+  nat_ip_allocate_option = "AUTO_ONLY"
+    Google manages NAT IPs. Use MANUAL_ONLY if partners need static outbound IPs.
+  source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
+    Scoped NAT.
+  enable_dynamic_port_allocation = true
+    Allows burst traffic beyond min_ports_per_vm = 64 floor.
+
+
+MODULE: firewall
+─────────────────
+
+Creates:      8x google_compute_firewall
+Rule names:   ${cluster_name}-${suffix}
+  Makes rules discoverable in GCP console — immediately tells which cluster
+  a rule belongs to and prevents name collisions with a second cluster.
+
+Variables node_subnet_cidr and pods_cidr are passed from the environment so
+rules reference the exact CIDRs in use.
+
+
+MODULE: gke
+────────────
+
+Creates:      google_container_cluster + 2x google_container_node_pool
+Provider:     google-beta (required for Dataplane V2 + Security Posture)
+
+remove_default_node_pool = true + initial_node_count = 1:
+  GKE requires at least one node to exist when a cluster is created. This
+  creates a temporary single-node default pool, then immediately removes it.
+  Actual pools are managed as separate google_container_node_pool resources,
+  giving independent lifecycle control.
+
+cluster_autoscaling.enabled = false:
+  Disables Node Auto-Provisioning (NAP). Node pools are managed explicitly,
+  giving full control over machine types, taints, and upgrade windows.
+
+
+VARIABLES STRATEGY
+───────────────────
+
+Two tiers:
+
+1. Variables with defaults — CIDRs, resource names, machine types, node counts.
+   Correct values are in variables.tf. An engineer can run terraform apply
+   without a terraform.tfvars file and get a correct environment.
+
+2. Variables without defaults — project_id and node_service_account. No defaults
+   because they are environment-specific secrets that would be wrong to commit.
+   Terraform fails immediately if not provided.
+
+In CI/CD:
+  Secrets are passed as TF_VAR_project_id and TF_VAR_node_service_account
+  environment variables. Never written to disk. No terraform.tfvars file on
+  the runner.
+
+For local development:
+  Engineers copy terraform.tfvars.example to terraform.tfvars, fill in the two
+  required values, and run Terraform locally. .gitignore excludes *.tfvars
+  (but not *.tfvars.example), ensuring secrets are never committed.
+
+
+OUTPUTS
+────────
+
+14 outputs across the environment.
+Notable:
+  gke_cluster_endpoint (sensitive = true)
+    The Kubernetes API server address
+  gke_cluster_ca_certificate (sensitive = true)
+    The cluster's CA cert for kubeconfig
+  kubectl_config_command
+    Prints the exact gcloud container clusters get-credentials command.
+    terraform output kubectl_config_command → paste into terminal → kubectl works.
+
+Sensitive outputs are hidden from terraform output by default.
+To retrieve: terraform output -raw gke_cluster_endpoint
+
+
+STAGE vs PROD SEPARATION
+──────────────────────────
+
+Stage and prod are separate Terraform roots — completely independent state files
+that can be applied independently. A change to prod requires no coordination
+with stage state.
+
+Why not workspaces:
+  Terraform workspaces share a single set of .tf files and use variables to
+  differ between environments. This creates risk: a bug in workspace selection
+  logic could apply stage configuration to prod. Separate directory roots make
+  separation structural and impossible to accidentally bypass.
+
+
+REMOTE STATE
+─────────────
+
+Backend: GCS with partial (empty) config:
+  backend "gcs" {}
+
+Backend details passed at terraform init time:
+  terraform init \
+    -backend-config="bucket=ximkart-prod-tf-state" \
+    -backend-config="prefix=prod/gke"
+
+Why partial config:
+  The bucket name is not committed to the repository. The same .tf files can be
+  initialised against different buckets — useful if restoring from backup or
+  migrating to a new bucket. Bucket name is held in a GitHub Secret.
+
+State locking:
+  GCS provides native state locking via object etag versioning. When Terraform
+  starts a plan or apply, it writes a lock object to GCS. If another Terraform
+  process tries to start simultaneously, it sees the lock and waits. No external
+  locking infrastructure needed (unlike AWS which requires DynamoDB).
+
+
+================================================================================
+10. GITHUB ACTIONS DESIGN
+================================================================================
+
+WORKFLOW ARCHITECTURE
+──────────────────────
+
+Event: Pull Request to main (touching terraform/**)
+    │
+    ▼
+Job: detect-changes
+    Uses dorny/paths-filter to check which files changed
+    Outputs: stage=true/false, prod=true/false
+    Module changes (terraform/modules/**) → both = true
+    │
+    ├── (if stage=true) ──► Job: plan-stage
+    │                           Runs in parallel with plan-prod
+    │                           fmt → init → validate → plan → PR comment
+    │
+    └── (if prod=true)  ──► Job: plan-prod
+                                Same steps, different working dir
+                                PR comment includes production warning
+
+Event: Push to main (merge)
+    │
+    ▼
+Job: detect-changes (same)
+    │
+    ├── (if stage=true) ──► Job: apply-stage
+    │                           auto → fresh plan → apply
+    │                           concurrency: serialize, no cancel
+    │
+    └── (if prod=true)  ──► Job: apply-prod
+                                needs: [apply-stage]
+                                condition: stage=success OR stage=skipped
+                                environment: production ← HUMAN APPROVAL GATE
+                                fresh plan → apply
+
+
+PLAN vs APPLY SEPARATION
+──────────────────────────
+
+On PR (plan only):
+  Terraform plans are read-only. They read GCS state and query GCP APIs to
+  build a diff, but make no changes. Plans are posted as PR comments.
+
+On merge (apply):
+  Apply jobs always run a FRESH PLAN immediately before applying. They never
+  apply the plan artifact from the PR. This is critical because:
+    - The PR may have been open for hours or days
+    - Another engineer may have applied a change to the same environment
+    - The GCP project's actual state may have drifted (manual console changes)
+  Applying a stale plan binary produces incorrect results.
+
+
+PLAN JOB DETAIL
+─────────────────
+
+step: Terraform Format Check
+  terraform fmt -check -recursive -diff -no-color
+  continue-on-error: true
+  Non-blocking. Engineers can see the plan even if formatting is wrong.
+  Shown as warning in PR comment.
+
+step: Terraform Init
+  terraform init -backend-config=... -input=false -no-color
+  Downloads providers, configures GCS backend. Fails if bucket does not exist
+  or credentials lack access.
+
+step: Terraform Validate
+  terraform validate -no-color
+  Validates HCL syntax and internal references. Does not contact GCP APIs.
+  Catches typos and type mismatches.
+
+step: Terraform Plan
+  terraform plan -detailed-exitcode -out=tfplan.binary
+  Exit 0 = no changes, Exit 1 = error, Exit 2 = changes
+  continue-on-error: true
+  -detailed-exitcode lets the apply job skip applying when there are no changes.
+
+step: Post Plan Comment (if: always())
+  Reads plan.txt, builds markdown comment, posts to PR.
+  if: always() ensures the comment is posted even if validate or plan failed —
+  engineers see the error in the PR.
+
+
+STAGE DEPLOYMENT FLOW
+──────────────────────
+
+1. PR merged to main
+2. detect-changes runs, emits stage=true
+3. apply-stage job starts:
+   - Authenticates to GCP via WIF
+   - Runs terraform init with stage backend config
+   - Runs terraform validate
+   - Runs terraform plan -detailed-exitcode
+   - If exit 0 (no changes): logs "State is up-to-date, skipping apply"
+   - If exit 2 (changes): runs terraform apply tfplan.binary
+4. Apply completes. GCP resources are updated.
+5. apply-prod job checks needs condition.
+
+
+PROD DEPLOYMENT FLOW
+─────────────────────
+
+1. apply-stage completes (or stage was not in the changeset)
+2. apply-prod job is queued and immediately PAUSED by GitHub
+3. GitHub sends notification to required reviewers on the production environment
+4. Reviewer opens GitHub, reviews the plan comment from the PR, clicks Approve
+5. apply-prod runs init/validate/plan/apply against prod GCS state and GCP project
+
+The production GitHub Environment is the ONLY human gate. If no reviewers are
+added to the environment, prod deploys automatically. Reviewers MUST be added
+before first use.
+
+
+CONCURRENCY PROTECTION
+───────────────────────
+
+Plan jobs: cancel-in-progress: true, group per feature branch
+  Two commits to a PR in quick succession — first plan is cancelled. Plans are
+  read-only, so cancellation is safe.
+
+Apply jobs: cancel-in-progress: false, global group
+  A running apply must never be cancelled. A partial apply leaves GCP resources
+  in an inconsistent state and can corrupt the state file. New requests queue
+  behind the running one.
+
+
+WORKLOAD IDENTITY FEDERATION
+──────────────────────────────
+
+No JSON service account keys stored anywhere. Instead:
+
+1. GitHub OIDC provider issues a short-lived JWT token for the run
+   Token contains: repository, workflow, ref, actor
+
+2. google-github-actions/auth@v2 sends this JWT to GCP STS
+
+3. GCP STS validates the token against the WIF provider config:
+   - Issuer must be https://token.actions.githubusercontent.com
+   - attribute.repository must match YOUR_ORG/YOUR_REPO
+
+4. GCP STS exchanges the JWT for a short-lived GCP access token
+   scoped to the CI/CD service account
+
+5. All subsequent gcloud/Terraform calls use this token
+   Token expires when the job ends
+
+The id-token: write permission in the workflow is required to request the
+GitHub OIDC token. Without it, the WIF exchange fails.
+
+
+REQUIRED SECRETS AND PERMISSIONS
+──────────────────────────────────
+
+Workflow-level permissions (in YAML):
+  contents: read       — clone the repo
+  pull-requests: write — post plan comments
+  id-token: write      — request OIDC token for WIF
+
+GitHub Secrets (per environment):
+  GCP_WIF_PROVIDER         — Full WIF provider resource name
+  GCP_SA_EMAIL             — Email of tf-cicd@PROJECT.iam.gserviceaccount.com
+  TF_PROJECT_ID            — GCP Project ID string (not number)
+  TF_NODE_SERVICE_ACCOUNT  — Email of ximkart-prod-gke-nodes@PROJECT.iam.gserviceaccount.com
+  TF_STATE_BUCKET          — GCS bucket name without gs://
+
+
+================================================================================
+11. PRODUCTION READINESS REVIEW
+================================================================================
+
+DECISION: Private Cluster with Public API Endpoint
+────────────────────────────────────────────────────
+
+Why chosen:
+  enable_private_nodes=true, enable_private_endpoint=false.
+  Nodes are private, API server has a public endpoint restricted to
+  master_authorized_networks. Recommended for most production teams because it
+  allows kubectl access without requiring a VPN or bastion for every developer.
+
+Alternative:
+  enable_private_endpoint=true — fully private API server. Requires a bastion
+  host, Cloud Shell, or IAP tunnel for all kubectl access. More secure but
+  significantly higher operational overhead.
+
+Advantage:
+  Developers can use kubectl from laptops if their IP is in
+  master_authorized_networks.
+
+Disadvantage:
+  API server endpoint is technically reachable from the internet — a
+  misconfigured master_authorized_networks (e.g., 0.0.0.0/0) would expose it.
+
+Future scaling:
+  If security posture requirement tightens, enable_private_endpoint = true can
+  be set by changing one variable — but requires adding a bastion or VPN
+  simultaneously.
+
+
+DECISION: Dataplane V2 (eBPF/Cilium)
+──────────────────────────────────────
+
+Why chosen:
+  Replaces kube-proxy iptables with eBPF. Better performance (O(1) service
+  lookup vs O(n) iptables rules), built-in network policy, better observability.
+
+Alternative:
+  Standard kube-proxy with iptables. Simpler, more widely understood, but
+  iptables rule count grows linearly with Services, causing latency at hundreds
+  of services.
+
+Advantage:
+  Scales to thousands of services without latency increase. Built-in network
+  policy (no separate CNI needed). Enables Cilium Hubble for deep observability.
+
+Disadvantage:
+  Less widely understood than kube-proxy. Debugging eBPF programs requires
+  different tooling.
+
+Future scaling:
+  Dataplane V2 is the correct long-term choice. No change needed.
+
+
+DECISION: REGULAR Release Channel
+───────────────────────────────────
+
+Why chosen:
+  GKE auto-upgrades on the REGULAR cadence. Receives Kubernetes releases after
+  RAPID has validated them — typically 2-4 weeks after RAPID, before STABLE.
+
+Alternative — STABLE:
+  4-8 weeks behind RAPID. Better for clusters where stability is prioritised
+  over new features.
+
+Alternative — No channel (manual):
+  Full control over upgrade timing. High operational overhead. Appropriate for
+  regulated environments with strict change management.
+
+Advantage:
+  Security patches applied automatically on a known schedule.
+
+Disadvantage:
+  Upgrades happen within the maintenance window whether or not your team is
+  monitoring.
+
+
+DECISION: /22 Node Subnet
+──────────────────────────
+
+Why chosen:
+  GCP subnet primary CIDRs cannot be expanded after GKE nodes are running in
+  them. A /24 handles today's maximum but becomes a constraint when adding node
+  pools. A /22 gives 1,022 IPs at zero extra cost.
+
+Alternative — /24:
+  Sufficient today. Creates subnet lock-in risk. Recovery requires full cluster
+  recreation.
+
+Advantage:
+  Never needs to be revisited. One decision taken once.
+
+Disadvantage:
+  None. GCP does not charge for unused IPs in a subnet.
+
+Future scaling:
+  /22 handles 4 node pools at maximum autoscale. If ever more is required, the
+  right architecture is a second cluster, not a larger subnet.
+
+
+DECISION: GCS State Backend (Partial Config)
+─────────────────────────────────────────────
+
+Why chosen:
+  GCS is the native Terraform remote state backend for GCP. Native state locking
+  via etag versioning means no external lock table. Versioning enabled on the
+  bucket provides full history of state files.
+
+Alternative — Terraform Cloud:
+  Managed state, run history, UI. Better for teams without GCP-native tooling
+  preference. Adds an external dependency.
+
+Alternative — Local state:
+  Only acceptable for throwaway environments. Never for production.
+
+Advantage:
+  No external dependency beyond GCS. Native locking. Works with existing IAM.
+
+Disadvantage:
+  Less visibility into plan/apply history than Terraform Cloud. No built-in UI.
+
+
+DECISION: Two GitHub Environments (stage + production)
+───────────────────────────────────────────────────────
+
+Why chosen:
+  GitHub Environments enable per-environment secrets and required reviewer
+  approval. The production environment's required reviewers are the only gate
+  between git push and terraform apply on production infrastructure.
+
+Advantage:
+  Native GitHub feature, no external tool required. Audit log shows who approved
+  which deployment.
+
+Disadvantage:
+  If no reviewers are added to the production environment, prod deploys
+  automatically. Must be configured correctly before first use.
+
+
+================================================================================
+12. FINAL VALIDATION
+================================================================================
+
+IS THE TERRAFORM CODE DEPLOYABLE?
+───────────────────────────────────
+
+Yes, with prerequisites. The code is syntactically valid and architecturally
+correct. The following must exist before terraform apply will succeed:
+  1. GCS state bucket must exist before terraform init
+  2. Node service account must be pre-created (input variable, not created by TF)
+  3. Required GCP APIs must be enabled (see below)
+  4. WIF pool and provider must be configured (for CI/CD)
+
+
+IS THE NETWORKING DESIGN VALID?
+────────────────────────────────
+
+Yes. All five conditions are met:
+  - Node subnet is a primary range inside the VPC ✓
+  - Pod range is a secondary range, not inside the VPC CIDR ✓
+  - Service range does not overlap pods, VPC, or control plane ✓
+  - Control plane CIDR (172.16.x/28) is in a separate RFC 1918 block ✓
+  - No range overlaps any other range across prod and stage ✓
+
+GCP's API will accept these CIDRs without conflict.
+
+
+IS THE CIDR PLAN VALID?
+────────────────────────
+
+Yes. The client's explicit requirement is satisfied:
+  AWS prod  10.10.0.0/16  ≠  GCP prod  10.100.0.0/16
+  AWS stage 10.20.0.0/16  ≠  GCP stage 10.200.0.0/16
+
+No GCP CIDR overlaps with any AWS CIDR, making a future hybrid connection
+feasible without NAT.
+
+
+REMAINING RISKS
+────────────────
+
+Risk                                                    | Severity | Mitigation
+────────────────────────────────────────────────────────────────────────────────
+production GitHub Environment has no required           | CRITICAL  | Must add reviewers before first workflow
+reviewers configured                                    |           | run. If empty, prod deploys automatically.
+────────────────────────────────────────────────────────────────────────────────
+No .terraform.lock.hcl committed yet                    | HIGH      | Run terraform init locally in both env
+                                                        |           | dirs and commit the lock files.
+────────────────────────────────────────────────────────────────────────────────
+Node service accounts not yet created                   | HIGH      | Prerequisite for apply. Terraform fails
+                                                        |           | at GKE node pool step if SA not found.
+────────────────────────────────────────────────────────────────────────────────
+GCS state buckets not yet created                       | HIGH      | Prerequisite for terraform init. Create
+                                                        |           | before first CI run.
+────────────────────────────────────────────────────────────────────────────────
+deletion_protection = true on prod cluster              | LOW/OK    | Intended behaviour. Cannot destroy prod
+                                                        |           | without a code change + PR + approval.
+────────────────────────────────────────────────────────────────────────────────
+master_authorized_networks only allows VPC CIDR         | LOW/OK    | Intentional. Engineers need VPN or Cloud
+                                                        |           | Shell for kubectl. Document for the team.
+
+
+PREREQUISITES BEFORE FIRST terraform apply
+────────────────────────────────────────────
+
+Step 1 — Enable GCP APIs (both projects):
+
+  gcloud services enable \
+    compute.googleapis.com \
+    container.googleapis.com \
+    cloudresourcemanager.googleapis.com \
+    iam.googleapis.com \
+    iamcredentials.googleapis.com \
+    sts.googleapis.com \
+    logging.googleapis.com \
+    monitoring.googleapis.com \
+    artifactregistry.googleapis.com \
+    --project=YOUR_PROJECT_ID
+
+  NOTE: sts.googleapis.com and iamcredentials.googleapis.com are required for
+  WIF to work. Without them the GitHub OIDC token exchange fails silently.
+
+
+Step 2 — Create GCS state buckets:
+
+  gsutil mb -p YOUR_PROJECT_ID -l asia-south1 gs://ximkart-prod-tf-state
+  gsutil versioning set on gs://ximkart-prod-tf-state
+
+  gsutil mb -p YOUR_STAGE_PROJECT_ID -l asia-south1 gs://ximkart-stage-tf-state
+  gsutil versioning set on gs://ximkart-stage-tf-state
+
+  Versioning is required — it lets you roll back to a previous state file if
+  an apply corrupts state.
+
+
+Step 3 — Create node service accounts:
+
+  gcloud iam service-accounts create ximkart-prod-gke-nodes \
+    --project=YOUR_PROJECT_ID \
+    --display-name="GKE Node SA — Production"
+
+  for ROLE in roles/logging.logWriter roles/monitoring.metricWriter \
+              roles/monitoring.viewer roles/artifactregistry.reader; do
+    gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
+      --member="serviceAccount:ximkart-prod-gke-nodes@YOUR_PROJECT_ID.iam.gserviceaccount.com" \
+      --role=$ROLE
+  done
+
+  Repeat for stage.
+
+
+Step 4 — Create WIF pool and provider:
+
+  PROJECT_ID="ximkart-prod"
+  PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+
+  gcloud iam workload-identity-pools create "github-pool" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --display-name="GitHub Actions Pool"
+
+  gcloud iam workload-identity-pools providers create-oidc "github-provider" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --workload-identity-pool="github-pool" \
+    --display-name="GitHub OIDC Provider" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+    --attribute-condition="assertion.repository=='YOUR_GITHUB_ORG/YOUR_REPO_NAME'"
+
+
+Step 5 — Create CI/CD service account and grant roles:
+
+  gcloud iam service-accounts create "tf-cicd" \
+    --project="${PROJECT_ID}" \
+    --display-name="Terraform CI/CD"
+
+  SA_EMAIL="tf-cicd@${PROJECT_ID}.iam.gserviceaccount.com"
+
+  for ROLE in \
+    roles/compute.networkAdmin \
+    roles/compute.securityAdmin \
+    roles/container.admin \
+    roles/iam.serviceAccountUser \
+    roles/logging.admin \
+    roles/monitoring.admin \
+    roles/resourcemanager.projectIamAdmin; do
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${SA_EMAIL}" \
+      --role="${ROLE}"
+  done
+
+  NOTE: roles/resourcemanager.projectIamAdmin is required because the GKE module
+  configures Workload Identity bindings (IAM on the node service account).
+
+
+Step 6 — Bind WIF to CI/CD service account:
+
+  gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+    --project="${PROJECT_ID}" \
+    --role="roles/iam.workloadIdentityUser" \
+    --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-pool/attribute.repository/YOUR_GITHUB_ORG/YOUR_REPO_NAME"
+
+
+Step 7 — Configure GitHub:
+
+  Create stage environment:
+    - No required reviewers
+    - Deployment branch: main
+
+  Create production environment:
+    - Add 1+ required reviewers
+    - Deployment branch: main
+    - Wait timer: 30 minutes (cooling-off period)
+    - Prevent self-review: enabled
+
+  Add all 5 secrets to each environment:
+    GCP_WIF_PROVIDER, GCP_SA_EMAIL, TF_PROJECT_ID,
+    TF_NODE_SERVICE_ACCOUNT, TF_STATE_BUCKET
+
+  Add branch protection on main:
+    - Require pull request reviews (1 required approver)
+    - Require status checks: "Plan · stage" and "Plan · prod"
+    - No direct pushes
+    - Do not allow force pushes
+
+
+Step 8 — Commit provider lock files:
+
+  cd terraform/environments/prod
+  terraform init -backend-config="bucket=ximkart-prod-tf-state" \
+                 -backend-config="prefix=prod/gke"
+
+  cd ../../environments/stage
+  terraform init -backend-config="bucket=ximkart-stage-tf-state" \
+                 -backend-config="prefix=stage/gke"
+
+  cd ../../../
+  git add terraform/environments/prod/.terraform.lock.hcl
+  git add terraform/environments/stage/.terraform.lock.hcl
+  git commit -m "chore: add terraform provider lock files"
+
+
+Step 9 — After first successful apply:
+
+  gcloud container clusters get-credentials ximkart-prod-gke \
+    --region asia-south1 --project YOUR_PROJECT_ID
+
+  kubectl get nodes
+  # Expected: 3 system-pool nodes + 6 general-pool nodes in Ready state
+
+
+WHAT MANUAL GCP CONFIGURATION IS REQUIRED
+───────────────────────────────────────────
+
+Everything described in the prerequisites above is imperative shell
+configuration — GCP resources that must exist before Terraform can run, but
+are not managed by this Terraform code.
+
+The reason they are not in Terraform is the chicken-and-egg problem:
+  - The CI/CD SA and WIF provider are needed to RUN Terraform
+  - So they cannot themselves be created by Terraform in CI
+
+They could be bootstrapped by a separate Terraform root with local state,
+which is a reasonable next step if the team wants to code-ify everything.
+
+
+================================================================================
+END OF ENGINEERING HANDOVER DOCUMENT
+All values reflect current code state:
+  Node subnets: /22
+  Production VPC: 10.100.0.0/16 | Stage VPC: 10.200.0.0/16
+  GitHub Actions workflow: v2 with -detailed-exitcode and TF_VAR_ variable passing
+================================================================================

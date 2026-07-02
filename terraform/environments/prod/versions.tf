@@ -17,9 +17,7 @@ terraform {
     }
   }
 
-  # Uncomment and configure for remote state (recommended for production):
-  # backend "gcs" {
-  #   bucket = "your-terraform-state-bucket"
-  #   prefix = "prod/gke"
-  # }
+  # Backend is configured at runtime via -backend-config in CI.
+  # For local runs: terraform init -backend-config="bucket=YOUR-BUCKET" -backend-config="prefix=prod/gke"
+  backend "gcs" {}
 }
