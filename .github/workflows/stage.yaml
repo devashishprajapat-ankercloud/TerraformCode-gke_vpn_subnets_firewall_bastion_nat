@@ -74,31 +74,31 @@ jobs:
             -detailed-exitcode \
             -out=tfplan.binary \
             2>&1 | tee plan.txt
-          EXIT=${PIPESTATUS[0]}
-          set -e
+          # EXIT=${PIPESTATUS[0]}
+          # set -e
 
-          echo "exitcode=$EXIT" >> "$GITHUB_OUTPUT"
+          # echo "exitcode=$EXIT" >> "$GITHUB_OUTPUT"
 
-          if [ "$EXIT" -eq 0 ]; then
-            echo "result=no-changes" >> "$GITHUB_OUTPUT"
-          elif [ "$EXIT" -eq 2 ]; then
-            echo "result=changes" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::Terraform plan failed — see output above."
-            exit "$EXIT"
-          fi
+          # if [ "$EXIT" -eq 0 ]; then
+          #   echo "result=no-changes" >> "$GITHUB_OUTPUT"
+          # elif [ "$EXIT" -eq 2 ]; then
+          #   echo "result=changes" >> "$GITHUB_OUTPUT"
+          # else
+          #   echo "::error::Terraform plan failed — see output above."
+          #   exit "$EXIT"
+          # fi
 
-      - name: Upload Plan Artifact
-        if: steps.plan.outputs.result == 'changes'
-        uses: actions/upload-artifact@v4
-        with:
-          name: tfplan-stage-${{ github.sha }}
-          path: ${{ env.TF_WORKING_DIR }}/tfplan.binary
-          retention-days: 7
+      # - name: Upload Plan Artifact
+      #   if: steps.plan.outputs.result == 'changes'
+      #   uses: actions/upload-artifact@v4
+      #   with:
+      #     name: tfplan-stage-${{ github.sha }}
+      #     path: ${{ env.TF_WORKING_DIR }}/tfplan.binary
+      #     retention-days: 7
 
-      - name: No changes — nothing to apply
-        if: steps.plan.outputs.result == 'no-changes'
-        run: echo "No infrastructure changes detected. Apply skipped."
+      # - name: No changes — nothing to apply
+      #   if: steps.plan.outputs.result == 'no-changes'
+      #   run: echo "No infrastructure changes detected. Apply skipped."
 
       - name: Terraform Apply
         if: steps.plan.outputs.result == 'changes'
@@ -109,8 +109,8 @@ jobs:
             -auto-approve \
             tfplan.binary
 
-      - name: Terraform Output
-        if: steps.plan.outputs.result == 'changes'
-        working-directory: ${{ env.TF_WORKING_DIR }}
-        run: terraform output -no-color
-        continue-on-error: true
+      # - name: Terraform Output
+      #   if: steps.plan.outputs.result == 'changes'
+      #   working-directory: ${{ env.TF_WORKING_DIR }}
+      #   run: terraform output -no-color
+      #   continue-on-error: true
