@@ -15,9 +15,9 @@ permissions:
 env:
   TF_IN_AUTOMATION: "true"
   TF_WORKING_DIR:                terraform/environments/stage
-  TF_VAR_project_id:             ${{ vars.PROJECT_ID }}
-  TF_VAR_node_service_account:   ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-  TF_VAR_ops_user_identity:      ${{ vars.OPS_USER_IDENTITY }}
+  TF_VAR_project_id:             ${{ vars.GCP_PROJECT_ID }}
+  TF_VAR_node_service_account:   ximkart-stage-gke-nodes@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+  TF_VAR_ops_user_identity:      user:devashish.prajapat@ankercloud.com
 
 jobs:
   plan:
@@ -35,8 +35,8 @@ jobs:
       - name: Authenticate to GCP via Workload Identity Federation
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: projects/336480893213/locations/global/workloadIdentityPools/github-pool/providers/github-provider
-          service_account:            terraform-github@chaiyn-sit.iam.gserviceaccount.com
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account:            ${{ vars.SERVICE_ACCOUNT }}
 
       - name: Setup Terraform ≥ 1.9
         uses: hashicorp/setup-terraform@v3
@@ -52,7 +52,7 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           terraform init \
-            -backend-config="bucket=chaiyn-tf-state" \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
             -backend-config="prefix=stage" \
             -input=false \
             -no-color
