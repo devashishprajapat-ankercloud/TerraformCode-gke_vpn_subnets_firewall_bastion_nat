@@ -10,6 +10,10 @@
 # .terraform.lock.hcl is intentionally NOT ignored — commit it to pin provider versions
 crash.log
 crash.*.log
+*.tfplan
+*.tfplan.binary
+terraform/environments/stage/tfplan
+terraform/environments/prod/tfplan
 override.tf
 override.tf.json
 *_override.tf
