@@ -20,7 +20,7 @@ env:
   TF_IN_AUTOMATION: "true"
   TF_WORKING_DIR:              terraform/environments/stage
   TF_VAR_project_id:           ${{ vars.GCP_PROJECT_ID }}
-  TF_VAR_node_service_account: ximkart-stage-gke-nodes@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+  TF_VAR_node_service_account: chaiyn-stage-gke-nodes@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
   TF_VAR_ops_user_identity:    user:devashish.prajapat@ankercloud.com
 
 jobs:
@@ -101,10 +101,8 @@ jobs:
       #   run: echo "No infrastructure changes detected. Apply skipped."
 
       - name: Terraform Apply
-        # if: steps.plan.outputs.result == 'changes'
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          # terraform destroy -input=false -auto-approve
           terraform apply \
             -input=false \
             -auto-approve \
