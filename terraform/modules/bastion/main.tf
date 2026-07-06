@@ -158,7 +158,7 @@ resource "google_compute_firewall" "iap_ssh" {
   direction   = "INGRESS"
   priority    = 1000
 
-  source_ranges = ["35.235.240.0/20"]  # GCP IAP TCP forwarding range — do not change
+  source_ranges = ["35.235.240.0/20"] # GCP IAP TCP forwarding range — do not change
   target_tags   = [var.bastion_tag]
 
   allow {
@@ -167,7 +167,7 @@ resource "google_compute_firewall" "iap_ssh" {
   }
 
   log_config {
-    metadata = "INCLUDE_ALL_METADATA"  # Log source IP, dest, port, identity for every SSH attempt
+    metadata = "INCLUDE_ALL_METADATA" # Log source IP, dest, port, identity for every SSH attempt
   }
 }
 
@@ -397,8 +397,8 @@ resource "google_compute_instance" "bastion" {
   }
 
   metadata = {
-    enable-oslogin           = "TRUE"   # SSH via GCP IAM identity, not SSH key files
-    disable-legacy-endpoints = "true"   # Block deprecated v1beta1 GCE metadata API
+    enable-oslogin           = "TRUE" # SSH via GCP IAM identity, not SSH key files
+    disable-legacy-endpoints = "true" # Block deprecated v1beta1 GCE metadata API
     startup-script           = local.startup_script
   }
 
@@ -408,9 +408,9 @@ resource "google_compute_instance" "bastion" {
   }
 
   shielded_instance_config {
-    enable_secure_boot          = true   # Verify boot chain cryptographically
-    enable_vtpm                 = true   # vTPM stores measured boot state
-    enable_integrity_monitoring = true   # Alert on boot sequence deviations
+    enable_secure_boot          = true # Verify boot chain cryptographically
+    enable_vtpm                 = true # vTPM stores measured boot state
+    enable_integrity_monitoring = true # Alert on boot sequence deviations
   }
 
   scheduling {

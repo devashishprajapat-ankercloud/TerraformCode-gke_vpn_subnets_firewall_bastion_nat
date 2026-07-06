@@ -11,7 +11,7 @@ module "vpc" {
 
   project_id   = var.project_id
   vpc_name     = var.vpc_name
-  description  = "Stage VPC — ximkart GKE platform (SIT / PRE-PROD)"
+  description  = "Stage VPC — chaiyn GKE platform (SIT / PRE-PROD)"
   routing_mode = "REGIONAL"
 }
 
@@ -26,7 +26,7 @@ module "subnets" {
       name                  = var.gke_node_subnet_name
       region                = var.region
       cidr                  = var.gke_node_subnet_cidr
-      description           = "GKE node subnet — ximkart-stage-gke"
+      description           = "GKE node subnet — chaiyn-stage-gke"
       private_google_access = true
       enable_flow_logs      = true
       secondary_ranges = [
@@ -107,7 +107,7 @@ module "gke" {
   project_id   = var.project_id
   region       = var.region
   cluster_name = var.cluster_name
-  description  = "Private regional GKE cluster — ximkart stage (SIT / PRE-PROD)"
+  description  = "Private regional GKE cluster — chaiyn stage (SIT / PRE-PROD)"
 
   network    = module.vpc.vpc_id
   subnetwork = module.subnets.subnet_ids[var.gke_node_subnet_name]

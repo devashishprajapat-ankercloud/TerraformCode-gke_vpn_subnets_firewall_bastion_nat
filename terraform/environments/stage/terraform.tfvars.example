@@ -23,21 +23,21 @@ project_id  = "chaiyn-sit"
 region      = "asia-south1"
 environment = "stage"
 
-vpc_name = "ximkart-stage-vpc"
+vpc_name = "chaiyn-stage-vpc"
 
-gke_node_subnet_name          = "ximkart-stage-gke-nodes"
+gke_node_subnet_name          = "chaiyn-stage-gke-nodes"
 gke_node_subnet_cidr          = "10.200.28.0/22"
-future_subnet_name            = "ximkart-stage-reserved"
+future_subnet_name            = "chaiyn-stage-reserved"
 future_subnet_cidr            = "10.200.40.0/24"
 pods_secondary_range_name     = "gke-pods"
 pods_cidr                     = "10.201.0.0/16"
 services_secondary_range_name = "gke-services"
 services_cidr                 = "10.202.0.0/20"
 
-router_name = "ximkart-stage-router"
-nat_name    = "ximkart-stage-nat"
+router_name = "chaiyn-stage-router"
+nat_name    = "chaiyn-stage-nat"
 
-cluster_name           = "ximkart-stage-gke"
+cluster_name           = "chaiyn-stage-gke"
 master_ipv4_cidr_block = "172.16.1.0/28"
 release_channel        = "REGULAR"
 deletion_protection    = false
@@ -55,7 +55,7 @@ master_authorized_networks = [
   }
 ]
 
-node_service_account = "ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
+node_service_account = "chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
 
 system_pool_machine_type = "e2-standard-2"
 system_pool_disk_type    = "pd-balanced"
@@ -69,11 +69,11 @@ app_pool_disk_size_gb = 50
 app_pool_min_nodes    = 1
 app_pool_max_nodes    = 3
 
-node_tags = ["ximkart-stage-gke-node"]
+node_tags = ["chaiyn-stage-gke-node"]
 
 node_labels = {
   "managed-by" = "terraform"
-  "cluster"    = "ximkart-stage-gke"
+  "cluster"    = "chaiyn-stage-gke"
   "env"        = "stage"
 }
 
@@ -81,9 +81,9 @@ node_labels = {
 # Bastion Host — IAP-only, no public IP
 # ==============================================================================
 
-bastion_name         = "ximkart-stage-bastion"
+bastion_name         = "chaiyn-stage-bastion"
 bastion_tag          = "bastion-host"
-bastion_sa_id        = "ximkart-stage-bastion-sa"
+bastion_sa_id        = "chaiyn-stage-bastion-sa"
 bastion_zone         = "asia-south1-a"
 bastion_machine_type = "e2-medium"
 bastion_boot_image   = "debian-cloud/debian-12"

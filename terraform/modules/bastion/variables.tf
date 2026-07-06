@@ -42,7 +42,7 @@ variable "bastion_subnet_cidr" {
 variable "bastion_name" {
   description = "Name of the bastion VM and prefix for all related resources"
   type        = string
-  default     = "ximkart-stage-bastion"
+  default     = "chaiyn-stage-bastion"
 }
 
 variable "bastion_tag" {
@@ -54,7 +54,7 @@ variable "bastion_tag" {
 variable "bastion_sa_id" {
   description = "account_id for the bastion service account. Must be ≤ 28 chars, lowercase alphanumeric + hyphens."
   type        = string
-  default     = "ximkart-stage-bastion-sa"
+  default     = "chaiyn-stage-bastion-sa"
 }
 
 variable "machine_type" {

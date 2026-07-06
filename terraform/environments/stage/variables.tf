@@ -17,12 +17,12 @@ variable "environment" {
 
 variable "vpc_name" {
   type    = string
-  default = "ximkart-stage-vpc"
+  default = "chaiyn-stage-vpc"
 }
 
 variable "gke_node_subnet_name" {
   type    = string
-  default = "ximkart-stage-gke-nodes"
+  default = "chaiyn-stage-gke-nodes"
 }
 
 variable "gke_node_subnet_cidr" {
@@ -32,7 +32,7 @@ variable "gke_node_subnet_cidr" {
 
 variable "future_subnet_name" {
   type    = string
-  default = "ximkart-stage-reserved"
+  default = "chaiyn-stage-reserved"
 }
 
 variable "future_subnet_cidr" {
@@ -62,17 +62,17 @@ variable "services_cidr" {
 
 variable "router_name" {
   type    = string
-  default = "ximkart-stage-router"
+  default = "chaiyn-stage-router"
 }
 
 variable "nat_name" {
   type    = string
-  default = "ximkart-stage-nat"
+  default = "chaiyn-stage-nat"
 }
 
 variable "cluster_name" {
   type    = string
-  default = "ximkart-stage-gke"
+  default = "chaiyn-stage-gke"
 }
 
 variable "master_ipv4_cidr_block" {
@@ -169,14 +169,14 @@ variable "app_pool_max_nodes" {
 
 variable "node_tags" {
   type    = list(string)
-  default = ["ximkart-stage-gke-node"]
+  default = ["chaiyn-stage-gke-node"]
 }
 
 variable "node_labels" {
   type = map(string)
   default = {
     "managed-by" = "terraform"
-    "cluster"    = "ximkart-stage-gke"
+    "cluster"    = "chaiyn-stage-gke"
   }
 }
 
@@ -187,7 +187,7 @@ variable "node_labels" {
 variable "bastion_name" {
   description = "Name of the bastion VM and prefix for all related resources"
   type        = string
-  default     = "ximkart-stage-bastion"
+  default     = "chaiyn-stage-bastion"
 }
 
 variable "bastion_tag" {
@@ -199,7 +199,7 @@ variable "bastion_tag" {
 variable "bastion_sa_id" {
   description = "Service account ID for the bastion (≤ 28 chars)"
   type        = string
-  default     = "ximkart-stage-bastion-sa"
+  default     = "chaiyn-stage-bastion-sa"
 }
 
 variable "bastion_zone" {

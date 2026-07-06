@@ -1,0 +1,96 @@
+name: Terraform Apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to apply (only stage is configured)"
+        required: true
+        type: choice
+        options:
+          - stage
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  apply:
+    name: "Apply · stage"
+    runs-on: ubuntu-latest
+    environment: stage
+    concurrency:
+      group: apply-stage
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/336480893213/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account:            terraform-github@chaiyn-sit.iam.gserviceaccount.com
+
+      - name: Setup Terraform ≥ 1.9
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      - name: Terraform Init
+        working-directory: terraform/environments/stage
+        run: |
+          terraform init \
+            -backend-config="bucket=chaiyn-tf-state" \
+            -backend-config="prefix=stage" \
+            -input=false \
+            -no-color
+
+      - name: Terraform Validate
+        working-directory: terraform/environments/stage
+        run: terraform validate -no-color
+
+      - name: Terraform Plan (pre-apply)
+        id: plan
+        working-directory: terraform/environments/stage
+        env:
+          TF_VAR_project_id:           ${{ vars.PROJECT_ID }}
+          TF_VAR_node_service_account: chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
+          TF_VAR_ops_user_identity:    ${{ vars.OPS_USER_IDENTITY }}
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -no-color \
+            -detailed-exitcode \
+            -out=tfplan.binary \
+            > plan.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+
+          cat plan.txt
+
+          if   [ $PLAN_EXIT -eq 0 ]; then echo "result=no-changes" >> $GITHUB_OUTPUT
+          elif [ $PLAN_EXIT -eq 2 ]; then echo "result=changes"    >> $GITHUB_OUTPUT
+          else
+            echo "::error::Terraform plan failed. See output above."
+            exit 1
+          fi
+
+      - name: No changes — skipping apply
+        if: steps.plan.outputs.result == 'no-changes'
+        run: echo "No infrastructure changes detected. Nothing to apply."
+
+      - name: Terraform Apply
+        if: steps.plan.outputs.result == 'changes'
+        working-directory: terraform/environments/stage
+        env:
+          TF_VAR_project_id:           ${{ vars.PROJECT_ID }}
+          TF_VAR_node_service_account: chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
+          TF_VAR_ops_user_identity:    ${{ vars.OPS_USER_IDENTITY }}
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            tfplan.binary

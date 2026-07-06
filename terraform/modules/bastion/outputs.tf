@@ -37,7 +37,7 @@ output "ssh_command" {
     Run this on your laptop to open an IAP SSH tunnel to the bastion.
     No public IP is needed. IAP authenticates you via your GCP identity.
   EOT
-  value = "gcloud compute ssh ${google_compute_instance.bastion.name} --zone=${google_compute_instance.bastion.zone} --project=${var.project_id} --tunnel-through-iap"
+  value       = "gcloud compute ssh ${google_compute_instance.bastion.name} --zone=${google_compute_instance.bastion.zone} --project=${var.project_id} --tunnel-through-iap"
 }
 
 output "startup_log_command" {

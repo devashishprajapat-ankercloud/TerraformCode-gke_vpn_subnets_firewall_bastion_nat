@@ -19,12 +19,12 @@ resource "google_container_cluster" "cluster" {
 
   name        = var.cluster_name
   project     = var.project_id
-  location    = var.region         # Regional cluster — HA across zones
+  location    = var.region # Regional cluster — HA across zones
   description = var.description
 
   # The default node pool must be removed; we manage node pools explicitly below.
   remove_default_node_pool = true
-  initial_node_count       = 1     # Required dummy value before removal
+  initial_node_count       = 1 # Required dummy value before removal
 
   network    = var.network
   subnetwork = var.subnetwork
@@ -47,8 +47,8 @@ resource "google_container_cluster" "cluster" {
   # master_authorized_networks CIDRs.
   # --------------------------------------------------------------------------
   private_cluster_config {
-    enable_private_nodes    = true            # Worker nodes have no public IPs
-    enable_private_endpoint = false           # Keep public endpoint for kubectl from authorized CIDRs
+    enable_private_nodes    = true  # Worker nodes have no public IPs
+    enable_private_endpoint = false # Keep public endpoint for kubectl from authorized CIDRs
     master_ipv4_cidr_block  = var.master_ipv4_cidr_block
   }
 
@@ -183,7 +183,7 @@ resource "google_container_node_pool" "system_pool" {
   name     = var.system_pool_name
   project  = var.project_id
   cluster  = google_container_cluster.cluster.name
-  location = var.region   # Regional — nodes spread across zones
+  location = var.region # Regional — nodes spread across zones
 
   # Initial node count per zone. Region has 3 zones → total = initial_node_count * 3
   initial_node_count = var.system_pool_initial_node_count
@@ -195,21 +195,21 @@ resource "google_container_node_pool" "system_pool" {
   }
 
   management {
-    auto_repair  = true   # Automatically repair unhealthy nodes
-    auto_upgrade = true   # Keep nodes on same version as control plane
+    auto_repair  = true # Automatically repair unhealthy nodes
+    auto_upgrade = true # Keep nodes on same version as control plane
   }
 
   upgrade_settings {
     strategy        = "SURGE"
-    max_surge       = 1   # One extra node spun up during upgrade
-    max_unavailable = 0   # No nodes taken down before replacement is ready
+    max_surge       = 1 # One extra node spun up during upgrade
+    max_unavailable = 0 # No nodes taken down before replacement is ready
   }
 
   node_config {
     machine_type = var.system_pool_machine_type
     disk_type    = var.system_pool_disk_type
     disk_size_gb = var.system_pool_disk_size_gb
-    image_type   = "COS_CONTAINERD"   # Container-Optimized OS — hardened, minimal
+    image_type   = "COS_CONTAINERD" # Container-Optimized OS — hardened, minimal
 
     # Dedicated service account for system pool nodes.
     # Should have minimal permissions (roles/logging.logWriter, monitoring.metricWriter).
@@ -243,7 +243,7 @@ resource "google_container_node_pool" "system_pool" {
     })
 
     metadata = {
-      disable-legacy-endpoints = "true"   # Security: disable GCE legacy metadata
+      disable-legacy-endpoints = "true" # Security: disable GCE legacy metadata
     }
 
     tags = concat(var.node_tags, ["gke-node", "gke-system-pool"])
@@ -281,7 +281,7 @@ resource "google_container_node_pool" "app_pool" {
 
   upgrade_settings {
     strategy        = "SURGE"
-    max_surge       = 2   # Allow 2 extra nodes during rolling upgrades
+    max_surge       = 2 # Allow 2 extra nodes during rolling upgrades
     max_unavailable = 0
   }
 
