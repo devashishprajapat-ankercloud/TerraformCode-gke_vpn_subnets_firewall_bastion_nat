@@ -96,7 +96,7 @@ variable "master_authorized_networks" {
       display_name = "stage-vpc"
     },
     {
-      cidr_block   = "10.200.32.0/28"
+      cidr_block   = "10.200.50.0/28"
       display_name = "stage-bastion-subnet"
     }
   ]
@@ -233,7 +233,7 @@ variable "bastion_subnet_cidr" {
     A /28 gives 14 usable IPs — more than enough for one bastion VM.
   EOT
   type        = string
-  default     = "10.200.32.0/28"
+  default     = "10.200.50.0/28"
 }
 
 variable "ops_user_identity" {

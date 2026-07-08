@@ -1,2744 +1,1190 @@
 ================================================================================
 ENGINEERING HANDOVER DOCUMENT
-ximkart GCP Infrastructure — Terraform & Networking Design
-Project: AWS ECS → GCP GKE Migration
-GCP Project ID:     chaiyn-sit
-GCP Project Number: 336480893213
+Project:    chaiyn GCP Infrastructure — Terraform & Networking Design
+Migration:  AWS ECS (ap-south-1, STPL-PROD-VPC) → GCP GKE (asia-south1)
+Stage GCP Project:  chaiyn-sit          (Project Number: 336480893213)
+Prod GCP Project:   chaiyn-production
 Region:             asia-south1 (Mumbai)
-Deployment Status:  NOT YET DEPLOYED — fresh customer project, first deployment pending
-Environments:       stage (code-ready), production (code-ready)
-Terraform:          >= 1.9.0 | Google Provider: ~6.0
+Terraform:          >= 1.9.0
+Google Provider:    ~> 6.0 (hashicorp/google + hashicorp/google-beta)
+Last Updated:       2026-07-08
 ================================================================================
-
-IMPORTANT — DEPLOYMENT STATE
-──────────────────────────────
-This infrastructure has NOT been deployed into the chaiyn-sit GCP project yet.
-The customer project is completely fresh. Before running any Terraform or GitHub
-Actions workflow, all prerequisites in Section 16 (Pre-deployment Checklist)
-must be completed manually by an administrator with Owner access to chaiyn-sit.
 
 
 ================================================================================
-1. PROJECT OVERVIEW
+SECTION 1 — PROJECT OVERVIEW
 ================================================================================
 
 PURPOSE
-────────
-This repository provisions the complete GCP cloud infrastructure for the ximkart
-platform. It replaces an AWS ECS-based deployment (STPL-PROD-VPC, ap-south-1)
-with a private, production-grade GKE cluster on GCP asia-south1 (Mumbai).
+-------
+This repository provisions private, production-grade GKE infrastructure on GCP
+for the chaiyn platform. It replaces AWS ECS clusters (sl-api-prod, sl-app-prod)
+running in the STPL-PROD-VPC (ap-south-1) with a private regional GKE cluster
+on GCP asia-south1 (Mumbai — same metro as the previous AWS region).
 
-ENVIRONMENT
-────────────
-  Stage:      Terraform code complete. NOT YET DEPLOYED into chaiyn-sit.
-              Will be used for SIT (System Integration Testing) and pre-production
-              validation once prerequisites are complete and first apply runs.
-  Production: Terraform code complete. NOT YET DEPLOYED into chaiyn-sit.
-              Mirrors stage design with larger node pools and tighter security.
-              Requires manual approval gate before apply.
+ENVIRONMENTS
+------------
+  Stage     GCP project: chaiyn-sit
+            Modules used: vpc, subnet, nat, firewall, gke, bastion (all 6)
+            Terraform root: terraform/environments/stage/
+            GKE cluster: chaiyn-stage-gke (private, regional, 3 zones)
+            Bastion: chaiyn-stage-bastion (IAP-only, no public IP)
 
-CLOUD PROVIDER
-───────────────
-  Google Cloud Platform (GCP)
-  Project ID:     chaiyn-sit
-  Project Number: 336480893213
-  Region:         asia-south1 (Mumbai — same metro as the previous AWS ap-south-1)
-
-DEPLOYMENT STATUS
-──────────────────
-  This is the FIRST deployment into the chaiyn-sit project. The project is fresh.
-  All prerequisites in Section 16 must be completed before the first terraform apply.
+  Prod      GCP project: chaiyn-production
+            Modules used: vpc, subnet, nat, firewall, gke (5 — no bastion yet)
+            Terraform root: terraform/environments/prod/
+            GKE cluster: chaiyn-gke-prod (private, regional, 3 zones)
+            Note: prod tfvars defines bastion values but prod main.tf does not
+                  yet include a module "bastion" block — pending addition.
 
 DEPLOYMENT MODEL
-─────────────────
+----------------
   Infrastructure as Code: HashiCorp Terraform >= 1.9.0
-  State backend: GCS bucket (manually created — see Section 16)
-  CI/CD: GitHub Actions — Changed-Path Multi-Environment with Promote-Left
-  Authentication: Workload Identity Federation (no JSON key files anywhere)
-  Stage: auto-deploys on merge to main (after prerequisites in Section 16 are done)
-  Production: requires human reviewer approval gate before apply
+  State backend:          GCS bucket (partial config — supplied at runtime)
+  Stage state:            bucket=chaiyn-tf-state  prefix=stage
+  Prod state:             bucket=chaiyn-tf-state  prefix=prod
+  Authentication:         Workload Identity Federation (no JSON keys anywhere)
+  CI/CD:                  GitHub Actions
+    Stage: auto-apply on push to 'stage' branch when terraform/** changes
+    Prod:  manual workflow_dispatch with conditional plan+apply
 
 CI/CD AUTHENTICATION FLOW
-──────────────────────────
-  GitHub Push / PR
-        │
-        ▼
+--------------------------
   GitHub Actions runner
-        │  Exchanges GitHub OIDC token for a short-lived GCP access token
-        ▼
-  Workload Identity Federation (GCP)
-        │  Verifies OIDC token from github.com against the WIF pool
-        │  Issues a GCP credential scoped to:
-        ▼
+       | (OIDC token for github.com repo)
+       v
+  GCP Workload Identity Federation
+       | (validates OIDC, issues short-lived GCP credential)
+       v
+  Service Account: terraform-github@chaiyn-sit.iam.gserviceaccount.com
+       | (has IAM roles to create all GCP resources)
+       v
+  terraform plan / apply
+       | (reads state from GCS, creates/updates resources)
+       v
+  GCP Infrastructure (VPC, GKE, Bastion, etc.)
+
+GITHUB VARIABLES REQUIRED (Repository → Settings → Variables → Actions)
+-------------------------------------------------------------------------
+  For stage.yaml:
+    GCP_PROJECT_ID    chaiyn-sit
+    WIF_PROVIDER      projects/336480893213/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+    SERVICE_ACCOUNT   terraform-github@chaiyn-sit.iam.gserviceaccount.com
+    TF_STATE_BUCKET   chaiyn-tf-state
+
+  For terraform-apply.yml:
+    PROJECT_ID        chaiyn-sit
+    OPS_USER_IDENTITY user:devashish.prajapat@ankercloud.com
+
+
+================================================================================
+SECTION 2 — REPOSITORY STRUCTURE
+================================================================================
+
+gcp terraform/
+├── .gitignore                               Excludes *.tfvars, *.tfstate, .terraform/, plan files
+├── .github/
+│   └── workflows/
+│       ├── stage.yaml                       Auto-apply on push to stage branch
+│       └── terraform-apply.yml             Manual workflow_dispatch apply
+├── info.txt                                 This document
+├── README.md                                Project overview
+└── terraform/
+    ├── environments/
+    │   ├── stage/                           Stage root module — run terraform from here
+    │   │   ├── main.tf                      Wires all 6 modules together
+    │   │   ├── variables.tf                 All input variable declarations
+    │   │   ├── outputs.tf                   Key resource IDs after apply
+    │   │   ├── providers.tf                 google + google-beta providers
+    │   │   ├── versions.tf                  Terraform >= 1.9, provider ~> 6.0, GCS backend
+    │   │   ├── terraform.tfvars             Actual values (DO NOT COMMIT)
+    │   │   ├── terraform.tfvars.example     Template — safe to commit
+    │   │   └── .terraform.lock.hcl         Provider version lock (COMMIT THIS)
+    │   └── prod/                            Prod root module — run terraform from here
+    │       ├── main.tf                      Wires vpc, subnet, nat, firewall, gke
+    │       ├── variables.tf                 Input variable declarations (some defaults stale)
+    │       ├── outputs.tf                   Key resource IDs after apply
+    │       ├── providers.tf                 google + google-beta providers
+    │       ├── versions.tf                  Terraform >= 1.9, provider ~> 6.0, GCS backend
+    │       ├── terraform.tfvars             Actual values (DO NOT COMMIT)
+    │       ├── terraform.tfvars.example     Template — safe to commit
+    │       └── .terraform.lock.hcl         Provider version lock (COMMIT THIS)
+    └── modules/
+        ├── vpc/                             Creates google_compute_network
+        │   ├── main.tf
+        │   ├── variables.tf
+        │   └── outputs.tf
+        ├── subnet/                          Creates google_compute_subnetwork (for_each)
+        │   ├── main.tf
+        │   ├── variables.tf
+        │   └── outputs.tf
+        ├── nat/                             Creates Cloud Router + Cloud NAT
+        │   ├── main.tf
+        │   ├── variables.tf
+        │   └── outputs.tf
+        ├── firewall/                        Creates 8 firewall rules for GKE
+        │   ├── main.tf
+        │   ├── variables.tf
+        │   └── outputs.tf
+        ├── gke/                             Creates GKE cluster + system-pool + general-pool
+        │   ├── main.tf
+        │   ├── variables.tf
+        │   └── outputs.tf
+        └── bastion/                         Creates subnet + SA + IAM + firewall + VM
+            ├── main.tf
+            ├── variables.tf
+            └── outputs.tf
+
+
+================================================================================
+SECTION 3 — COMPLETE RESOURCE INVENTORY
+================================================================================
+
+STAGE ENVIRONMENT — 29 GCP RESOURCES
+--------------------------------------
+
+ # | Resource Type                        | Name                                    | Module
+---|--------------------------------------|-----------------------------------------|----------
+ 1 | google_compute_network               | chaiyn-stage-vpc                        | vpc
+ 2 | google_compute_subnetwork            | chaiyn-stage-gke-nodes                  | subnet
+ 3 | google_compute_subnetwork            | chaiyn-stage-reserved                   | subnet
+ 4 | google_compute_subnetwork            | chaiyn-stage-bastion-subnet             | bastion
+ 5 | google_compute_router                | chaiyn-stage-router                     | nat
+ 6 | google_compute_router_nat            | chaiyn-stage-nat                        | nat
+ 7 | google_compute_firewall              | chaiyn-stage-gke-master-to-nodes        | firewall
+ 8 | google_compute_firewall              | chaiyn-stage-gke-nodes-to-nodes         | firewall
+ 9 | google_compute_firewall              | chaiyn-stage-gke-pods-to-pods           | firewall
+10 | google_compute_firewall              | chaiyn-stage-gke-allow-health-checks    | firewall
+11 | google_compute_firewall              | chaiyn-stage-gke-nodes-to-master        | firewall
+12 | google_compute_firewall              | chaiyn-stage-gke-nodes-to-google-apis   | firewall
+13 | google_compute_firewall              | chaiyn-stage-gke-nodes-internet-egress  | firewall
+14 | google_compute_firewall              | chaiyn-stage-gke-deny-all-ingress       | firewall
+15 | google_compute_firewall              | chaiyn-stage-bastion-allow-iap-ssh      | bastion
+16 | google_compute_firewall              | chaiyn-stage-bastion-to-gke-master      | bastion
+17 | google_compute_firewall              | chaiyn-stage-bastion-to-google-apis     | bastion
+18 | google_compute_firewall              | chaiyn-stage-bastion-internet-egress    | bastion
+19 | google_service_account               | chaiyn-stage-bastion-sa                 | bastion
+20 | google_project_iam_member            | bastion-sa / container.developer        | bastion
+21 | google_project_iam_member            | bastion-sa / logging.logWriter          | bastion
+22 | google_project_iam_member            | bastion-sa / monitoring.metricWriter    | bastion
+23 | google_service_account_iam_member    | ops_user / iam.serviceAccountUser       | bastion
+24 | google_iap_tunnel_instance_iam_member| ops_user / iap.tunnelResourceAccessor   | bastion
+25 | google_compute_instance_iam_member   | ops_user / compute.osAdminLogin         | bastion
+26 | google_compute_instance              | chaiyn-stage-bastion                    | bastion
+27 | google_container_cluster             | chaiyn-stage-gke                        | gke
+28 | google_container_node_pool           | system-pool                             | gke
+29 | google_container_node_pool           | general-pool                            | gke
+
+PRODUCTION ENVIRONMENT — 18 GCP RESOURCES
+-------------------------------------------
+Resources 1-6 and 7-18 from the stage table (no bastion resources 4, 15-26).
+Differences from stage:
+  - Project: chaiyn-production
+  - VPC CIDR: 10.100.0.0/16 (vs 10.200.0.0/16)
+  - Cluster name: chaiyn-gke-prod (vs chaiyn-stage-gke)
+  - App pool: e2-standard-4 (vs e2-standard-2)
+  - App pool autoscale: min 2, max 10 per zone (vs 1-3)
+  - System pool autoscale: min 1, max 3 per zone (vs 1-2)
+  - deletion_protection: true (vs false)
+  - No bastion module wired in prod main.tf yet
+
+PRE-CREATED RESOURCES (not managed by Terraform)
+-------------------------------------------------
+These must be manually created before the first terraform apply:
+
   terraform-github@chaiyn-sit.iam.gserviceaccount.com
-        │  This SA has the IAM roles required to create GCP resources
-        │  It is NOT created by Terraform — it must exist before the first run
-        ▼
-  Terraform (plan / apply)
-        │  Reads state from GCS bucket
-        │  Creates/updates GCP resources in chaiyn-sit
-        ▼
-  GCP Infrastructure (VPC, GKE, bastion, etc.)
+    Purpose: GitHub Actions CI/CD identity (impersonated via WIF)
+    Roles:   compute.networkAdmin, compute.securityAdmin, container.admin,
+             iam.serviceAccountAdmin, iam.serviceAccountUser,
+             resourcemanager.projectIamAdmin, storage.admin, logging.admin,
+             monitoring.admin
 
-HIGH-LEVEL ARCHITECTURE
-────────────────────────
-  Each environment is a self-contained Terraform root with its own state file.
-  Six reusable modules (vpc, subnet, nat, firewall, gke, bastion) are wired
-  together in the environment's main.tf. The stage environment uses all six
-  modules. The production environment currently uses five (no bastion yet).
+  chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
+    Purpose: GKE worker node identity (stage)
+    Roles:   logging.logWriter, monitoring.metricWriter,
+             monitoring.viewer, artifactregistry.reader
 
-  Within each environment, resources follow this hierarchy:
-    VPC → Subnets → Cloud Router/NAT → Firewall Rules → GKE Cluster → Bastion
+  chaiyn-prod-gke-nodes@chaiyn-production.iam.gserviceaccount.com
+    Purpose: GKE worker node identity (prod)
+    Roles:   Same as stage node SA
 
-  All GKE worker nodes are private (no public IPs). The control plane API
-  endpoint is public but locked to master_authorized_networks. Engineers access
-  the cluster exclusively through the bastion host, which is reachable only via
-  GCP Identity-Aware Proxy (IAP) TCP Tunneling.
+  GCS state bucket: chaiyn-tf-state (in chaiyn-sit, asia-south1)
+    Stores Terraform state for both environments:
+      gs://chaiyn-tf-state/stage/  (stage.tfstate)
+      gs://chaiyn-tf-state/prod/   (prod.tfstate)
 
-
-================================================================================
-2. COMPLETE RESOURCE INVENTORY
-================================================================================
-
-STAGE ENVIRONMENT — 29 GCP RESOURCES (to be created on first apply)
-──────────────────────────────────────────────────────────────────────
-
- #  | Resource Type                    | Resource Name                        | Module    | Purpose                                         | Key Dependencies
-----|----------------------------------|--------------------------------------|-----------|--------------------------------------------------|----------------------------------
- 1  | google_compute_network           | ximkart-stage-vpc                    | vpc       | Custom-mode VPC, all stage resources attach here| None (root resource)
- 2  | google_compute_subnetwork        | ximkart-stage-gke-nodes              | subnet    | GKE worker node primary IPs (10.200.28.0/22)    | vpc
- 3  | google_compute_subnetwork        | ximkart-stage-reserved               | subnet    | Reserved for future workloads (10.200.40.0/24)  | vpc
- 4  | google_compute_subnetwork        | ximkart-stage-bastion-subnet         | bastion   | Dedicated /28 subnet for bastion VM             | vpc
- 5  | google_compute_router            | ximkart-stage-router                 | nat       | Cloud Router (control plane for NAT + BGP)      | vpc
- 6  | google_compute_router_nat        | ximkart-stage-nat                    | nat       | Cloud NAT for GKE nodes + bastion egress        | router, subnets, bastion
- 7  | google_compute_firewall          | ximkart-stage-gke-master-to-nodes    | firewall  | Control plane → kubelet, webhooks (TCP multi)   | vpc
- 8  | google_compute_firewall          | ximkart-stage-gke-nodes-to-nodes     | firewall  | Node-to-node traffic (all TCP/UDP/ICMP)         | vpc
- 9  | google_compute_firewall          | ximkart-stage-gke-pods-to-pods       | firewall  | Pod-to-pod traffic across secondary range       | vpc
-10  | google_compute_firewall          | ximkart-stage-gke-allow-health-checks| firewall  | GCP LB health check probes (TCP all)            | vpc
-11  | google_compute_firewall          | ximkart-stage-gke-nodes-to-master    | firewall  | Nodes → API server egress (TCP 443, 10250)      | vpc
-12  | google_compute_firewall          | ximkart-stage-gke-nodes-to-google-apis| firewall | Private Google Access egress (TCP 443)          | vpc
-13  | google_compute_firewall          | ximkart-stage-gke-nodes-internet-egress| firewall| Internet egress via Cloud NAT (TCP 80/443)      | vpc
-14  | google_compute_firewall          | ximkart-stage-gke-deny-all-ingress   | firewall  | Explicit default-deny with audit logging        | vpc
-15  | google_compute_firewall          | ximkart-stage-bastion-allow-iap-ssh  | bastion   | SSH from IAP proxy range 35.235.240.0/20 only   | vpc
-16  | google_compute_firewall          | ximkart-stage-bastion-to-gke-master  | bastion   | Bastion → GKE API server egress (TCP 443)       | vpc
-17  | google_compute_firewall          | ximkart-stage-bastion-to-google-apis | bastion   | Bastion → PGA VIPs egress (TCP 443)             | vpc
-18  | google_compute_firewall          | ximkart-stage-bastion-internet-egress| bastion   | Bastion startup script package downloads        | vpc
-19  | google_service_account           | ximkart-stage-bastion-sa             | bastion   | Dedicated least-privilege identity for bastion  | None
-20  | google_project_iam_member        | bastion container.developer          | bastion   | Bastion SA can run kubectl operations           | SA #19
-21  | google_project_iam_member        | bastion logging.logWriter            | bastion   | Bastion SA can write to Cloud Logging           | SA #19
-22  | google_project_iam_member        | bastion monitoring.metricWriter      | bastion   | Bastion SA can write VM metrics                 | SA #19
-23  | google_service_account_iam_member| ops_user iam.serviceAccountUser      | bastion   | Ops user can impersonate bastion SA (OS Login)  | SA #19
-24  | google_iap_tunnel_instance_iam_member | ops_user iap.tunnelResourceAccessor| bastion | Ops user can IAP-tunnel to this VM             | VM #26
-25  | google_compute_instance_iam_member| ops_user compute.osAdminLogin       | bastion   | Ops user can SSH as sudoer via OS Login         | VM #26
-26  | google_compute_instance          | ximkart-stage-bastion                | bastion   | Bastion VM, no public IP, IAP-only access       | SA #19, firewall #15, subnet #4
-27  | google_container_cluster         | ximkart-stage-gke                    | gke       | Private regional GKE cluster, 3 zones           | subnet #2, firewall #7-14
-28  | google_container_node_pool       | system-pool                          | gke       | kube-system workloads, tainted, e2-standard-2   | cluster #27
-29  | google_container_node_pool       | general-pool                         | gke       | Application workloads, e2-standard-2, 1-3/zone  | cluster #27
-
-PRODUCTION ENVIRONMENT — 18 GCP RESOURCES (code-complete, not yet applied to chaiyn-sit)
-──────────────────────────────────────────────────────────────────────────────────────────
-  Resources 1-6 and 7-18 above without bastion resources (items 4, 15-26).
-  Production node SA (ximkart-prod-gke-nodes@chaiyn-sit.iam.gserviceaccount.com)
-  must be pre-created manually before first apply (see Section 16).
-  App pool uses e2-standard-4 (vs e2-standard-2 in stage).
+  Workload Identity Federation pool + provider (in chaiyn-sit):
+    Pool:     github-pool
+    Provider: github-provider
+    Full name: projects/336480893213/locations/global/workloadIdentityPools/
+               github-pool/providers/github-provider
 
 
 ================================================================================
-3. ARCHITECTURE WORKFLOW
+SECTION 4 — RESOURCE EXPLANATIONS
 ================================================================================
 
-Complete infrastructure creation flow (stage, sequential as Terraform applies):
+VPC (module vpc)
+  Resource: google_compute_network "chaiyn-stage-vpc" / "chaiyn-prod-vpc"
+  Purpose:  Custom-mode VPC — no auto-subnets. Every subnet defined explicitly.
+  Settings: routing_mode=REGIONAL (BGP routes stay in asia-south1 only),
+            mtu=1460 (GCP default — do NOT change for GKE),
+            delete_default_routes_on_create=false (Cloud NAT needs the default route)
+  Dependency: None — this is the root resource. Everything else depends on it.
 
-Developer writes Terraform code
-          │
-          ▼
-Git push / PR opened against main
-          │
-          ▼
-GitHub Actions: detect-changes job
-  (dorny/paths-filter reads diff)
-          │
-          ├─► If stage/** or modules/** changed:
-          │         plan-stage job runs (fmt → init → validate → plan → PR comment)
-          │
-          └─► If prod/** or modules/** changed:
-                    plan-prod job runs (same steps, adds "⚠️ Production" warning)
-          │
-          ▼
-PR reviewed, approved, merged to main
-          │
-          ▼
-GitHub Actions: apply-stage (auto, no gate)
-  Authenticates to GCP via Workload Identity Federation
-  → issues credential for terraform-github@chaiyn-sit.iam.gserviceaccount.com
-          │
-          ▼
-[STEP 1] VPC Created
-  google_compute_network "ximkart-stage-vpc"
-  Custom-mode, REGIONAL routing, MTU 1460, no auto-subnets
-          │
-          │  vpc_id (self-link) passed to → subnet module, nat module, gke module
-          │  vpc_name passed to → firewall module, bastion module
-          ▼
-[STEP 2] Subnets Created (3 subnets in parallel)
-  google_compute_subnetwork "ximkart-stage-gke-nodes"  (10.200.28.0/22)
-    + secondary range gke-pods     (10.201.0.0/16)
-    + secondary range gke-services (10.202.0.0/20)
-    Private Google Access: ON, Flow Logs: ON
+SUBNETS (module subnet)
+  Resource: google_compute_subnetwork (for_each over subnets list)
 
-  google_compute_subnetwork "ximkart-stage-reserved"   (10.200.40.0/24)
-    Private Google Access: ON, no secondary ranges
+  chaiyn-stage-gke-nodes (10.200.28.0/22)
+    Purpose:  Primary IPs for GKE worker nodes. /22 = 1,022 IPs.
+              Secondary ranges: gke-pods (10.201.0.0/16), gke-services (10.202.0.0/20)
+    Settings: private_ip_google_access=true, flow_logs=true (50% sampling, 5s)
+    Why /22:  GCP subnets cannot be expanded once GKE nodes are running. /24 (254 IPs)
+              exhausts quickly with autoscaling. /22 gives 4x headroom permanently.
 
-  google_compute_subnetwork "ximkart-stage-bastion-subnet" (10.200.50.0/28)
-    Created by bastion module, Private Google Access: ON
-          │
-          │  subnet self-links passed to → nat module, gke module
-          ▼
-[STEP 3] Cloud Router Created
-  google_compute_router "ximkart-stage-router"
-  Attached to VPC, region asia-south1, BGP ASN 64514
-          │
-          ▼
-[STEP 4] Cloud NAT Created
-  google_compute_router_nat "ximkart-stage-nat"
-  Scoped to: GKE node subnet + bastion subnet (LIST_OF_SUBNETWORKS)
-  AUTO_ONLY IPs, dynamic port allocation ON
-          │
-          ▼
-[STEP 5] Bastion Service Account + IAM Created
-  google_service_account "ximkart-stage-bastion-sa"
-  IAM bindings: container.developer, logging.logWriter, monitoring.metricWriter
-  SA-level binding: ops_user gets iam.serviceAccountUser on this SA
-          │
-          ▼
-[STEP 6] Firewall Rules Created (12 rules in parallel: 8 GKE + 4 bastion)
-  GKE rules target tag: ximkart-stage-gke-node
-  Bastion rules target tag: bastion-host
-  (See Section 8 for full rule details)
-          │
-          ▼
-[STEP 7] GKE Cluster Created
-  google_container_cluster "ximkart-stage-gke"
-  Private regional (asia-south1-a/b/c), VPC-native, Dataplane V2
-  Control plane peered VPC: 172.16.1.0/28
-  ~10-15 minute operation
-          │
-          ▼
-[STEP 8] Node Pools Created (in parallel after cluster)
-  google_container_node_pool "system-pool"
-    e2-standard-2, 1-2/zone, taint: node-role/system=true:NoSchedule
-  google_container_node_pool "general-pool"
-    e2-standard-2, 1-3/zone, no taint
-          │
-          ▼
-[STEP 9] Bastion VM Created
-  google_compute_instance "ximkart-stage-bastion"
-  Zone: asia-south1-a, machine: e2-medium, no public IP
-  Startup script installs: gcloud CLI, kubectl, GKE auth plugin, terraform
-  IAP IAM bindings applied to this instance
-          │
-          ▼
-Terraform apply completes (total: 29 resources)
-          │
-          ▼
-apply-prod job queued → PAUSED for human approval
-  GitHub sends notification to production environment reviewers
-  Reviewer clicks Approve in GitHub → apply-prod runs
-  (Production mirrors stage but uses larger node pools, no bastion yet)
-          │
-          ▼
-Infrastructure ready.
+  chaiyn-stage-reserved (10.200.40.0/24)
+    Purpose:  Reserved for future workloads (monitoring, databases, tooling).
+    Settings: private_ip_google_access=true, no secondary ranges, no NAT scope.
 
-kubectl ACCESS FLOW (post-deploy):
-  Engineer laptop
-      │  gcloud compute ssh ximkart-stage-bastion
-      │  --zone=asia-south1-a --project=chaiyn-sit
-      │  --tunnel-through-iap
-      ▼
-  GCP IAP Proxy (35.235.240.0/20)
-      │  IAM check: does engineer have iap.tunnelResourceAccessor on this VM?
-      │  If NO → HTTP 403 (connection refused before reaching VM)
-      │  If YES → TCP tunnel opened to bastion:22
-      ▼
-  Bastion VM (10.200.50.x, no public IP)
-      │  OS Login authenticates engineer as IAM identity
-      │  kubectl is pre-configured (startup script ran get-credentials)
-      ▼
-  GKE API Server (172.16.1.0/28, Google-managed VPC, TCP 443)
-      │  master_authorized_networks: 10.200.0.0/16 + 10.200.50.0/28
-      │  Bastion IP (10.200.50.x) is inside 10.200.0.0/16 → ALLOWED
-      ▼
-  Kubernetes cluster responds
+  chaiyn-stage-bastion-subnet (10.200.50.0/28)
+    Purpose:  Dedicated /28 for the bastion VM. Isolated from GKE node traffic.
+    Created by: bastion module (not subnet module)
+    Why dedicated: Firewall rules are tag-based, but a dedicated subnet provides
+                   network-layer isolation. Bastion traffic is identifiable in flow
+                   logs. A compromised bastion cannot reach nodes at the L3 layer.
+
+  NOTE: stage terraform.tfvars sets bastion_subnet_cidr = "10.200.50.0/28"
+        The variables.tf default says "10.200.32.0/28" but tfvars overrides it.
+        The master_authorized_networks in tfvars correctly lists "10.200.50.0/28".
+        The tfvars.example and main.tf comments still reference 10.200.32.0/28
+        — these should be updated for consistency.
+
+CLOUD ROUTER (module nat)
+  Resource: google_compute_router "chaiyn-stage-router"
+  Purpose:  Control plane for Cloud NAT. Also ready for future VPN/Interconnect.
+  BGP ASN:  64514 (private-use range 64512-65534)
+  Dependency: VPC must exist first.
+
+CLOUD NAT (module nat)
+  Resource: google_compute_router_nat "chaiyn-stage-nat"
+  Purpose:  Outbound-only internet access for private nodes (no public node IPs).
+            Required for: container image pulls (Docker Hub, ghcr.io),
+                          apt-get on bastion during startup, external API calls.
+  Scope:    LIST_OF_SUBNETWORKS (stage: GKE node subnet + bastion subnet)
+            (prod: GKE node subnet only — no bastion yet)
+  IPs:      AUTO_ONLY — Google assigns ephemeral public IPs. Use MANUAL_ONLY if
+            external services need to allowlist a fixed outbound IP.
+  Settings: min_ports_per_vm=64, enable_dynamic_port_allocation=true,
+            nat_log_filter=ERRORS_ONLY
+
+FIREWALL RULES (module firewall) — 8 rules on tag: chaiyn-stage-gke-node
+  All rules use the cluster_name as prefix: "chaiyn-stage-gke-<suffix>"
+
+  Rule 1: master-to-nodes     INGRESS  172.16.1.0/28 → nodes  TCP 443,8443,9443,10250,15017
+    Purpose: Control plane reaches kubelet (10250), webhooks (443/8443/9443), Istio (15017)
+    If missing: kubectl exec/logs/port-forward fail; rolling deployments stall.
+
+  Rule 2: nodes-to-nodes      INGRESS  10.200.28.0/22 → nodes  TCP+UDP all, ICMP
+    Purpose: Inter-node communication — DaemonSets, kubelet sync, Cilium health checks.
+    If missing: Cross-node DaemonSet traffic and Cilium peer checks fail.
+
+  Rule 3: pods-to-pods        INGRESS  10.201.0.0/16 → nodes   TCP+UDP all, ICMP
+    Purpose: Pod-to-pod traffic. GCP firewall checks source IP at node NIC — pod IPs
+             from the secondary range must be explicitly allowed.
+    If missing: All cross-node pod-to-pod traffic is blocked. Services backed by pods
+                on different nodes fail silently.
+
+  Rule 4: allow-health-checks INGRESS  35.191.0.0/16, 130.211.0.0/22 → nodes  TCP all
+    Purpose: GCP Load Balancer health check probes.
+    If missing: LB marks all backends unhealthy; external services unreachable.
+
+  Rule 5: nodes-to-master     EGRESS   nodes → 172.16.1.0/28   TCP 443, 10250
+    Purpose: Nodes register with and report to the API server.
+    If missing: Nodes cannot join cluster; existing nodes become NotReady.
+
+  Rule 6: nodes-to-google-apis EGRESS  nodes → 199.36.153.4/30, 199.36.153.8/30, 34.126.0.0/18  TCP 443
+    Purpose: Private Google Access — Cloud Logging, Monitoring, Artifact Registry.
+             Traffic never leaves Google's network.
+    If missing: Container logs stop. Metrics stop. Image pulls from Artifact Registry fail.
+
+  Rule 7: nodes-internet-egress EGRESS  nodes → 0.0.0.0/0   TCP 80, 443  (priority 1100)
+    Purpose: Internet egress via Cloud NAT for public registries (Docker Hub, ghcr.io).
+    Priority 1100 (lower priority than rule 6 at 1000) ensures Google API traffic
+    takes the Private Google Access path, not Cloud NAT.
+    If missing: Image pulls from Docker Hub / GitHub Container Registry fail.
+
+  Rule 8: deny-all-ingress    INGRESS  0.0.0.0/0 → nodes   DENY ALL   (priority 65534)
+    Purpose: Explicit default-deny. GCP has an implicit deny but it produces no logs.
+             This rule logs every denied connection attempt to Cloud Logging.
+    If missing: Functionally identical — but all blocked traffic becomes invisible.
+
+BASTION FIREWALL RULES (module bastion) — 4 rules on tag: bastion-host
+
+  Rule B1: chaiyn-stage-bastion-allow-iap-ssh   INGRESS  35.235.240.0/20 → bastion  TCP 22
+    Purpose: SSH only from GCP IAP proxy. Engineers connect via IAP, not direct SSH.
+    If missing: IAP tunnel authenticates OK but TCP times out.
+
+  Rule B2: chaiyn-stage-bastion-to-gke-master   EGRESS  bastion → 172.16.1.0/28   TCP 443
+    Purpose: Allows kubectl from bastion to reach the GKE API server.
+    If missing: All kubectl commands time out.
+
+  Rule B3: chaiyn-stage-bastion-to-google-apis  EGRESS  bastion → PGA VIPs  TCP 443  (priority 1000)
+    Purpose: gcloud, kubectl, terraform call Google APIs via Private Google Access.
+    If missing: gcloud auth, kubectl auth, terraform state access all fail.
+
+  Rule B4: chaiyn-stage-bastion-internet-egress EGRESS  bastion → 0.0.0.0/0  TCP 80,443  (priority 1100)
+    Purpose: Startup script needs internet to download packages from apt mirrors,
+             packages.cloud.google.com, apt.releases.hashicorp.com.
+             Can be removed after first boot to harden egress profile.
+    If missing: Startup script fails; gcloud/kubectl/terraform not installed.
+
+BASTION SERVICE ACCOUNT (module bastion)
+  Resource: google_service_account "chaiyn-stage-bastion-sa"
+  Purpose:  Dedicated VM identity with least-privilege roles.
+  Roles:    container.developer (kubectl), logging.logWriter, monitoring.metricWriter
+  NOT granted: cluster-admin, storage, networking, IAM roles.
+
+BASTION IAM BINDINGS (module bastion) — all instance-scoped
+  google_service_account_iam_member  ops_user → iam.serviceAccountUser on bastion SA
+    Required by OS Login: connecting user must have this to establish session identity.
+  google_iap_tunnel_instance_iam_member  ops_user → iap.tunnelResourceAccessor on VM
+    Gate for IAP TCP Tunneling. Without this, IAP returns HTTP 403.
+  google_compute_instance_iam_member  ops_user → compute.osAdminLogin on VM
+    SSH + sudo via OS Login. No SSH key files needed.
+
+BASTION VM (module bastion)
+  Resource: google_compute_instance "chaiyn-stage-bastion"
+  Machine:  e2-medium (2 vCPU, 4 GB RAM)
+  Zone:     asia-south1-a
+  Disk:     20 GB pd-balanced, Debian 12 LTS
+  No public IP (no access_config block in network_interface)
+  Features: OS Login (enable-oslogin=TRUE), Shielded VM (secure boot + vTPM + integrity),
+            disable-legacy-endpoints=true
+  Startup script installs: gcloud CLI, gke-gcloud-auth-plugin, kubectl, terraform
+  Pre-fetches GKE credentials into /root/.kube/config and /etc/skel/.kube/config
+
+GKE CLUSTER (module gke)
+  Resource: google_container_cluster "chaiyn-stage-gke"  (provider: google-beta)
+  Type:     Private regional cluster, asia-south1 (3 zones: a/b/c)
+
+  Private Cluster Config:
+    enable_private_nodes=true    — nodes have NO public IPs
+    enable_private_endpoint=false — API server has a public endpoint, access controlled
+                                    by master_authorized_networks
+    master_ipv4_cidr_block=172.16.1.0/28  — Google-managed control plane VPC
+
+  Master Authorized Networks:
+    10.200.0.0/16   — entire stage VPC CIDR
+    10.200.50.0/28  — bastion subnet (belt-and-suspenders — already inside VPC CIDR)
+
+  Networking:
+    networking_mode=VPC_NATIVE, datapath_provider=ADVANCED_DATAPATH (eBPF/Cilium)
+    ip_allocation_policy: cluster_secondary_range=gke-pods, services_secondary_range=gke-services
+
+  Features:
+    Workload Identity: workload_pool=chaiyn-sit.svc.id.goog
+    Binary Authorization: DISABLED (enable after setting up attestors — Phase 2)
+    Cluster Autoscaling: NAP disabled — node pools defined explicitly
+    Release Channel: REGULAR (security patches ~6 weeks after RAPID)
+    Maintenance Window: Sat-Sun 22:00-06:00 UTC (03:30-11:30 IST)
+    Logging: SYSTEM_COMPONENTS + WORKLOADS
+    Monitoring: SYSTEM_COMPONENTS + Managed Prometheus
+    Security Posture: BASIC / VULNERABILITY_BASIC
+    deletion_protection: false (stage) / true (prod)
+
+SYSTEM NODE POOL (module gke)
+  Resource: google_container_node_pool "system-pool"
+  Purpose:  Runs kube-system workloads only (CoreDNS, metrics-server, DaemonSets)
+  Machine:  e2-standard-2 (2 vCPU, 8 GB RAM)
+  Disk:     50 GB pd-balanced, COS_CONTAINERD
+  Scale:    1-2 nodes/zone (stage) | 1-3 nodes/zone (prod)  — BALANCED across 3 zones
+  Taint:    node-role/system=true:NO_SCHEDULE  (repels all non-system pods)
+  Shielded: enable_secure_boot=true, enable_integrity_monitoring=true
+  Upgrade:  SURGE max_surge=1, max_unavailable=0 (zero-downtime)
+  Workload Identity: GKE_METADATA mode (blocks raw GCE metadata from pods)
+
+APPLICATION NODE POOL (module gke)
+  Resource: google_container_node_pool "general-pool"
+  Purpose:  Runs all migrated workloads (Java/Spring Boot APIs, microservices)
+  Machine:  e2-standard-2 (stage) | e2-standard-4 (prod, 4 vCPU, 16 GB RAM)
+  Disk:     50 GB pd-balanced, COS_CONTAINERD
+  Scale:    1-3 nodes/zone (stage) | 2-10 nodes/zone (prod)  — BALANCED
+  No taint — accepts all application pods
+  Shielded: enable_secure_boot=true, enable_integrity_monitoring=true
+  Upgrade:  SURGE max_surge=2, max_unavailable=0
+  Workload Identity: GKE_METADATA mode
 
 
 ================================================================================
-4. NETWORKING
+SECTION 5 — NETWORKING DOCUMENTATION
 ================================================================================
 
-VPC
-────
-Name:          ximkart-stage-vpc (stage) / ximkart-prod-vpc (prod)
-Type:          Custom-mode (no auto-subnets)
-Routing mode:  REGIONAL — BGP routes scoped to asia-south1
-MTU:           1460 (GCP default; required for GKE, do not change)
-Default route: 0.0.0.0/0 kept (required for Cloud NAT to function)
+VPC DESIGN
+----------
+  Stage VPC:    chaiyn-stage-vpc    CIDR: 10.200.0.0/16    Project: chaiyn-sit
+  Prod VPC:     chaiyn-prod-vpc     CIDR: 10.100.0.0/16    Project: chaiyn-production
 
-Custom-mode means every subnet is defined explicitly. GCP would otherwise
-create one auto-subnet per region globally — undesirable for controlled environments.
+  Type:         Custom-mode (no auto-subnets)
+  Routing mode: REGIONAL (BGP routes confined to asia-south1)
+  MTU:          1460 (GCP default — required for GKE, must not change)
 
-SUBNETS
-────────
-Stage has three subnets:
+SUBNETS — STAGE
+---------------
+| Name                       | Region      | CIDR              | Type    | Purpose                        |
+|----------------------------|-------------|-------------------|---------|--------------------------------|
+| chaiyn-stage-gke-nodes     | asia-south1 | 10.200.28.0/22    | Private | GKE worker node primary IPs    |
+|   ↳ secondary: gke-pods    |             | 10.201.0.0/16     | Private | Pod IPs (VPC-native alias IPs) |
+|   ↳ secondary: gke-services|             | 10.202.0.0/20     | Private | Kubernetes ClusterIP services  |
+| chaiyn-stage-reserved      | asia-south1 | 10.200.40.0/24    | Private | Reserved for future workloads  |
+| chaiyn-stage-bastion-subnet| asia-south1 | 10.200.50.0/28    | Private | Bastion VM (dedicated, /28)    |
 
-1. ximkart-stage-gke-nodes (10.200.28.0/22)
-   - Primary CIDR: 10.200.28.0/22 (1,022 usable IPs for node VMs)
-   - Secondary range "gke-pods": 10.201.0.0/16 (65,536 pod IPs)
-   - Secondary range "gke-services": 10.202.0.0/20 (4,096 service ClusterIPs)
-   - Private Google Access: ON (nodes reach *.googleapis.com without internet)
-   - VPC Flow Logs: ON (50% sampling, 5-second intervals, full metadata)
+SUBNETS — PRODUCTION
+---------------------
+| Name                       | Region      | CIDR              | Type    | Purpose                        |
+|----------------------------|-------------|-------------------|---------|--------------------------------|
+| chaiyn-prod-gke-nodes      | asia-south1 | 10.100.28.0/22    | Private | GKE worker node primary IPs    |
+|   ↳ secondary: gke-pods    |             | 10.101.0.0/16     | Private | Pod IPs (VPC-native alias IPs) |
+|   ↳ secondary: gke-services|             | 10.102.0.0/20     | Private | Kubernetes ClusterIP services  |
+| chaiyn-prod-master         | asia-south1 | 10.100.40.0/24    | Private | Reserved for future workloads  |
 
-2. ximkart-stage-reserved (10.200.40.0/24)
-   - Reserved for future workloads (monitoring agents, databases, tooling)
-   - Private Google Access: ON
-   - No secondary ranges, no flow logs
+CONTROL PLANE CIDRs (Google-managed, separate VPCs peered into yours)
+----------------------------------------------------------------------
+  Stage:  172.16.1.0/28   (GKE peered VPC — do not route to this manually)
+  Prod:   172.16.0.0/28
 
-3. ximkart-stage-bastion-subnet (10.200.50.0/28)
-   - Created by the bastion module, not the subnet module
-   - Dedicated /28 for the bastion VM only (14 usable IPs)
-   - Private Google Access: ON (bastion reaches Cloud APIs without internet)
-   - Included in Cloud NAT scope (bastion needs NAT for startup script package downloads)
+AWS REFERENCE (for future hybrid connectivity — no overlap with GCP CIDRs)
+---------------------------------------------------------------------------
+  AWS Prod VPC:   10.10.0.0/16      GCP Prod VPC:  10.100.0.0/16  → NO overlap
+  AWS Stage VPC:  10.20.0.0/16      GCP Stage VPC: 10.200.0.0/16  → NO overlap
 
-SECONDARY IP RANGES (GKE VPC-native / alias IPs)
-──────────────────────────────────────────────────
-GKE uses VPC-native networking (alias IPs). Each GKE worker node gets a slice
-of the pod secondary range assigned as alias IPs on its NIC. Pods on that node
-receive IPs from that alias slice. This means:
-  - Pod IPs are real VPC IPs, routable anywhere in the VPC without static routes
-  - Pod-to-pod traffic across nodes goes via GCP's network fabric, not tunnels
-  - Firewall rules can match on pod IPs directly
-  - Required for Dataplane V2 (Cilium/eBPF)
+COMPLETE CIDR ZERO-OVERLAP VERIFICATION
+-----------------------------------------
+  10.10.0.0/16      AWS prod            10.10.0.0   – 10.10.255.255
+  10.20.0.0/16      AWS stage           10.20.0.0   – 10.20.255.255
+  10.100.0.0/16     GCP prod VPC        10.100.0.0  – 10.100.255.255
+  10.100.28.0/22    GCP prod nodes      inside /16  (sub-range)
+  10.100.40.0/24    GCP prod reserved   inside /16  (sub-range)
+  10.100.50.0/28    GCP prod bastion    inside /16  (sub-range, pending)
+  10.101.0.0/16     GCP prod pods       10.101.0.0  – 10.101.255.255
+  10.102.0.0/20     GCP prod services   10.102.0.0  – 10.102.15.255
+  172.16.0.0/28     GCP prod ctrl plane 172.16.0.0  – 172.16.0.15
+  10.200.0.0/16     GCP stage VPC       10.200.0.0  – 10.200.255.255
+  10.200.28.0/22    GCP stage nodes     inside /16  (sub-range)
+  10.200.40.0/24    GCP stage reserved  inside /16  (sub-range)
+  10.200.50.0/28    GCP stage bastion   inside /16  (sub-range)
+  10.201.0.0/16     GCP stage pods      10.201.0.0  – 10.201.255.255
+  10.202.0.0/20     GCP stage services  10.202.0.0  – 10.202.15.255
+  172.16.1.0/28     GCP stage ctrl      172.16.1.0  – 172.16.1.15
+  All ranges: NO OVERLAPS
+
+ROUTING
+-------
+  Cloud Router:  chaiyn-stage-router / chaiyn-prod-router
+  BGP ASN:       64514 (private-use — no active BGP peers currently)
+  Default route: 0.0.0.0/0 kept on VPC (required for Cloud NAT to function)
+  No custom route tables — Cloud NAT handles private node egress automatically.
+
+NAT CONFIGURATION
+-----------------
+  Stage NAT: chaiyn-stage-nat
+    Scope:       LIST_OF_SUBNETWORKS — GKE node subnet + bastion subnet
+    IPs:         AUTO_ONLY (Google-managed ephemeral public IPs)
+    Min ports:   64/VM, dynamic allocation enabled
+    Logging:     ERRORS_ONLY
+    Traffic:     Outbound-only. Internet cannot initiate inbound through NAT.
+
+  Prod NAT: chaiyn-prod-nat
+    Scope:       LIST_OF_SUBNETWORKS — GKE node subnet only
+    IPs:         AUTO_ONLY
+    Settings:    Same as stage
 
 PRIVATE GOOGLE ACCESS
-──────────────────────
-Enabled on all three stage subnets. When Private Google Access is ON, VMs
-without public IPs can reach *.googleapis.com by using Google's internal virtual
-IPs (199.36.153.4/30 for restricted.googleapis.com, 199.36.153.8/30 for
-private.googleapis.com). DNS resolution returns these VIPs instead of public IPs.
-Traffic stays entirely within Google's network — never traverses the internet.
+---------------------
+  Enabled on all subnets (private_ip_google_access=true).
+  Effect: VMs with no public IP can reach *.googleapis.com via Google's internal
+  virtual IPs (199.36.153.4/30, 199.36.153.8/30) instead of public internet.
+  Traffic never leaves Google's network. Faster and more reliable than NAT path.
 
-MASTER AUTHORIZED NETWORKS
-────────────────────────────
-The GKE control plane's public API endpoint is locked to:
-  10.200.0.0/16   — entire stage VPC CIDR
-  10.200.50.0/28  — bastion subnet explicitly (belt-and-suspenders with VPC CIDR)
+KUBECTL ACCESS PATH (stage)
+----------------------------
+  Developer laptop
+      | gcloud compute ssh chaiyn-stage-bastion
+      | --zone=asia-south1-a --project=chaiyn-sit --tunnel-through-iap
+      v
+  GCP IAP Proxy (35.235.240.0/20)
+      | IAM check: does engineer have iap.tunnelResourceAccessor on this VM?
+      | NO → HTTP 403. YES → TCP tunnel to bastion:22
+      v
+  Bastion VM (10.200.50.x, no public IP, asia-south1-a)
+      | OS Login: creates Linux user from GCP identity
+      | osAdminLogin: grants sudo
+      | kubectl pre-configured (startup script ran get-credentials)
+      v
+  GKE API Server (172.16.1.0/28, public URL, master_authorized_networks enforced)
+      | Bastion IP 10.200.50.x is inside 10.200.0.0/16 → ALLOWED
+      v
+  GKE Cluster (chaiyn-stage-gke)
 
-This means:
-  - No engineer laptop can reach the API server directly
-  - GitHub Actions CI/CD runners cannot reach the API server (Terraform uses
-    GCP APIs, not the Kubernetes API, so this is fine)
-  - Only the bastion VM (10.200.50.x) can run kubectl commands
+FIREWALL RULES — COMPLETE REFERENCE
+------------------------------------
+All 8 GKE rules target network tag: chaiyn-stage-gke-node
+All 4 bastion rules target network tag: bastion-host
 
-CLOUD ROUTER
-─────────────
-Name:    ximkart-stage-router
-Region:  asia-south1
-Network: ximkart-stage-vpc
-BGP ASN: 64514 (private-use range 64512-65534)
+GKE Rules:
+  Rule                           Dir  Source/Dest          Protocol    Ports          Priority
+  chaiyn-stage-gke-master-to-nodes INGRESS  172.16.1.0/28   TCP         443,8443,9443,10250,15017  1000
+  chaiyn-stage-gke-nodes-to-nodes  INGRESS  10.200.28.0/22  TCP+UDP+ICMP all                       1000
+  chaiyn-stage-gke-pods-to-pods    INGRESS  10.201.0.0/16   TCP+UDP+ICMP all                       1000
+  chaiyn-stage-gke-allow-health-checks INGRESS 35.191.0.0/16,130.211.0.0/22 TCP all                1000
+  chaiyn-stage-gke-nodes-to-master EGRESS   172.16.1.0/28   TCP         443, 10250     1000
+  chaiyn-stage-gke-nodes-to-google-apis EGRESS 199.36.x,34.126.x TCP   443            1000
+  chaiyn-stage-gke-nodes-internet-egress EGRESS 0.0.0.0/0   TCP         80, 443        1100
+  chaiyn-stage-gke-deny-all-ingress INGRESS 0.0.0.0/0      DENY ALL    all            65534
 
-The Cloud Router is the control plane for Cloud NAT. It is also the attachment
-point for future BGP sessions (Cloud VPN, Interconnect). BGP is not currently
-active — only the NAT functionality is used. The ASN must be set but has no
-operational significance until a BGP peer is configured.
+Bastion Rules:
+  Rule                                  Dir     Source/Dest             Protocol  Ports    Priority
+  chaiyn-stage-bastion-allow-iap-ssh    INGRESS 35.235.240.0/20         TCP       22       1000
+  chaiyn-stage-bastion-to-gke-master    EGRESS  172.16.1.0/28           TCP       443      1000
+  chaiyn-stage-bastion-to-google-apis   EGRESS  199.36.x,34.126.x       TCP       443      1000
+  chaiyn-stage-bastion-internet-egress  EGRESS  0.0.0.0/0               TCP       80,443   1100
 
-CLOUD NAT
-──────────
-Name:           ximkart-stage-nat
-Router:         ximkart-stage-router
-IP allocation:  AUTO_ONLY (Google assigns ephemeral public IPs)
-Scope:          LIST_OF_SUBNETWORKS → GKE node subnet + bastion subnet
-Min ports/VM:   64 (with dynamic port allocation, nodes can borrow more)
-Logging:        ERRORS_ONLY (change to ALL for debugging)
+NOTE ON PRIORITY: Lower number = higher priority. Rule at 1100 is evaluated after
+all rules at 1000. This ensures Google API traffic (1000) takes Private Google
+Access before falling through to the internet egress rule (1100).
 
-NAT covers BOTH the GKE node subnet and the bastion subnet. The bastion has no
-public IP, so it needs Cloud NAT for outbound internet access during the startup
-script (apt-get, package repo downloads). After startup, only Private Google
-Access is needed for normal operations.
-
-FIREWALL FLOW SUMMARY
-──────────────────────
-Ingress to GKE nodes:
-  ALLOW: Control plane (172.16.1.0/28) → TCP 443,8443,9443,10250,15017
-  ALLOW: GKE nodes (10.200.28.0/22) → all TCP/UDP/ICMP
-  ALLOW: Pods (10.201.0.0/16) → all TCP/UDP/ICMP
-  ALLOW: GCP LB health checkers (35.191.0.0/16, 130.211.0.0/22) → TCP all
-  DENY:  Everything else (priority 65534, logged)
-
-Egress from GKE nodes:
-  ALLOW: → Control plane (172.16.1.0/28) TCP 443,10250
-  ALLOW: → Google API VIPs (199.36.x, 34.126.x) TCP 443 (Private Google Access)
-  ALLOW: → Internet (0.0.0.0/0) TCP 80,443 via Cloud NAT (priority 1100)
-
-Ingress to bastion:
-  ALLOW: GCP IAP proxy (35.235.240.0/20) → TCP 22 (SSH)
-  DENY:  Everything else (implicit GCP deny)
-
-Egress from bastion:
-  ALLOW: → GKE control plane (172.16.1.0/28) TCP 443 (kubectl)
-  ALLOW: → Google API VIPs (199.36.x, 34.126.x) TCP 443 (gcloud/kubectl auth)
-  ALLOW: → Internet (0.0.0.0/0) TCP 80,443 (startup script packages)
-
-DNS
-────
-GCP uses internal DNS for all VPC resources. Node hostnames resolve automatically
-within the VPC. Private Google Access causes *.googleapis.com DNS to resolve to
-private/restricted VIPs instead of public IPs (handled automatically by GCP when
-private_ip_google_access = true on the subnet).
-
-NODE NETWORKING
-────────────────
-Each GKE node VM:
-  - Gets one primary IP from 10.200.28.0/22 (its node IP)
-  - Gets a /25 alias IP block from 10.201.0.0/16 (pod IPs allocated from this)
-  - Has no public IP (enable_private_nodes = true)
-  - Reaches Google APIs via Private Google Access
-  - Reaches internet via Cloud NAT (source NATted to ephemeral public IP)
-
-POD NETWORKING
-───────────────
-Each pod gets one IP from the node's alias /25 slice (drawn from 10.201.0.0/16).
-Pod IPs are routable anywhere in the VPC without static routes. Cross-node
-pod-to-pod traffic is routed by GCP's network fabric natively (no overlay, no
-tunnel, no iptables DNAT). Cilium (Dataplane V2) handles all in-cluster traffic.
-
-SERVICE NETWORKING
-───────────────────
-Kubernetes ClusterIP services get virtual IPs from 10.202.0.0/20. These are
-virtual IPs maintained in the Cilium eBPF dataplane — they never appear as real
-GCP IP addresses. Load balancing from service VIP to pod IPs happens entirely
-in eBPF before packets leave the pod namespace.
+NETWORK TAGS
+------------
+  chaiyn-stage-gke-node   Applied to all GKE nodes.   Targeted by 8 GKE firewall rules.
+  gke-node                Added to all GKE nodes.     Generic tag.
+  gke-system-pool         Added to system pool nodes.
+  gke-app-pool            Added to app pool nodes.
+  bastion-host            Applied to bastion VM.       Targeted by 4 bastion firewall rules.
 
 
 ================================================================================
-5. IP ADDRESS PLANNING
+SECTION 6 — RESOURCE DEPENDENCY TREE
 ================================================================================
 
-STAGE ENVIRONMENT
-──────────────────────────────────────────────────────────────────────────────
-| Resource                    | CIDR              | Usable IPs | Notes                    |
-|-----------------------------|-------------------|------------|--------------------------|
-| Stage VPC                   | 10.200.0.0/16     | 65,534     | All stage resources      |
-| GKE Node Subnet             | 10.200.28.0/22    | 1,022      | Worker node primary IPs  |
-| Bastion Subnet (dedicated)  | 10.200.50.0/28    | 14         | Bastion VM only          |
-| Reserved Subnet             | 10.200.40.0/24    | 254        | Future use               |
-| Pods Secondary Range        | 10.201.0.0/16     | 65,536     | Pod alias IPs            |
-| Services Secondary Range    | 10.202.0.0/20     | 4,096      | ClusterIP virtual IPs    |
-| GKE Master (Control Plane)  | 172.16.1.0/28     | 16         | Google-managed VPC       |
+module.vpc (google_compute_network)
+├── module.subnets (google_compute_subnetwork × 2)
+│   ├── module.nat (google_compute_router + google_compute_router_nat)
+│   │   └── depends on module.bastion (for bastion subnet self-link in stage)
+│   └── module.gke (google_container_cluster)
+│       ├── google_container_node_pool "system-pool"
+│       └── google_container_node_pool "general-pool"
+├── module.firewall (google_compute_firewall × 8)
+│   └── (module.gke depends_on module.firewall — rules must exist before cluster)
+└── module.bastion (stage only)
+    ├── google_compute_subnetwork "chaiyn-stage-bastion-subnet"
+    ├── google_service_account "chaiyn-stage-bastion-sa"
+    │   ├── google_project_iam_member (container.developer)
+    │   ├── google_project_iam_member (logging.logWriter)
+    │   ├── google_project_iam_member (monitoring.metricWriter)
+    │   └── google_service_account_iam_member (ops_user → serviceAccountUser)
+    ├── google_compute_firewall (× 4 bastion rules)
+    └── google_compute_instance "chaiyn-stage-bastion"
+        ├── google_iap_tunnel_instance_iam_member (ops_user → tunnelResourceAccessor)
+        └── google_compute_instance_iam_member (ops_user → osAdminLogin)
 
-PRODUCTION ENVIRONMENT
-──────────────────────────────────────────────────────────────────────────────
-| Resource                    | CIDR              | Usable IPs | Notes                    |
-|-----------------------------|-------------------|------------|--------------------------|
-| Production VPC              | 10.100.0.0/16     | 65,534     | All prod resources       |
-| GKE Node Subnet             | 10.100.28.0/22    | 1,022      | Worker node primary IPs  |
-| Reserved Subnet             | 10.100.40.0/24    | 254        | Future use               |
-| Pods Secondary Range        | 10.101.0.0/16     | 65,536     | Pod alias IPs            |
-| Services Secondary Range    | 10.102.0.0/20     | 4,096      | ClusterIP virtual IPs    |
-| GKE Master (Control Plane)  | 172.16.0.0/28     | 16         | Google-managed VPC       |
-
-AWS REFERENCE (must not overlap for future hybrid connectivity)
-──────────────────────────────────────────────────────────────────────────────
-| Environment  | AWS VPC CIDR    | GCP VPC CIDR    | Overlap? |
-|--------------|-----------------|-----------------|----------|
-| Production   | 10.10.0.0/16    | 10.100.0.0/16   | NO       |
-| Stage        | 10.20.0.0/16    | 10.200.0.0/16   | NO       |
-
-WHY EACH CIDR EXISTS
-─────────────────────
-
-Stage VPC (10.200.0.0/16):
-  Container for all stage networking. 10.200.x.x chosen to visually distinguish
-  from prod (10.100.x.x) and from both AWS VPCs. Enables future VPC peering
-  between stage and prod without routing conflicts.
-
-GKE Node Subnet (10.200.28.0/22):
-  /22 chosen over /24 because GCP subnet primary CIDRs cannot be expanded after
-  GKE nodes are running. /24 gives 254 IPs (handles today), /22 gives 1,022 IPs
-  (19x headroom). GCP does not charge for unused IPs. A /22 eliminates this
-  decision permanently.
-
-Bastion Subnet (10.200.50.0/28):
-  /28 gives 14 usable IPs — more than enough for one bastion VM. A dedicated
-  subnet isolates bastion firewall rules from node firewall rules. Traffic
-  from/to the bastion is clearly identifiable in VPC flow logs. The bastion
-  cannot reach nodes at the firewall layer (different tags, different rules).
-
-Pods Secondary Range (10.201.0.0/16):
-  Must not overlap VPC CIDR (10.200.0.0/16). 10.201.0.0/16 starts exactly one
-  /16 above the VPC. With max 9 nodes × 110 pods/node = 990 pods worst-case,
-  the /16 provides 65x headroom. Secondary ranges must be outside the VPC CIDR.
-
-Services Secondary Range (10.202.0.0/20):
-  4,096 ClusterIP addresses. More than enough for hundreds of Kubernetes Services.
-  These are virtual IPs, never assigned to any real GCP resource. Range does not
-  overlap VPC, pods, or control plane.
-
-GKE Master (172.16.1.0/28):
-  Google creates a separate VPC for the control plane and VPC-peers it with your
-  VPC using this /28 CIDR. Must be exactly /28, must not overlap anything. Sitting
-  in 172.16.x.x (different RFC 1918 block from all 10.x.x.x ranges). Stage uses
-  172.16.1.0/28, prod uses 172.16.0.0/28 — adjacent /28 blocks, non-overlapping.
-
-ZERO-OVERLAP VERIFICATION
-──────────────────────────
-Range               First Address    Last Address     Overlaps?
-10.10.0.0/16        10.10.0.0        10.10.255.255    No
-10.20.0.0/16        10.20.0.0        10.20.255.255    No
-10.100.0.0/16       10.100.0.0       10.100.255.255   No
-10.100.28.0/22      10.100.28.0      10.100.31.255    Inside /16 ✓
-10.100.40.0/24      10.100.40.0      10.100.40.255    Inside /16 ✓
-10.101.0.0/16       10.101.0.0       10.101.255.255   No (adjacent, not inside)
-10.102.0.0/20       10.102.0.0       10.102.15.255    No
-172.16.0.0/28       172.16.0.0       172.16.0.15      No (different RFC block)
-10.200.0.0/16       10.200.0.0       10.200.255.255   No
-10.200.28.0/22      10.200.28.0      10.200.31.255    Inside /16 ✓
-10.200.40.0/24      10.200.40.0      10.200.40.255    Inside /16 ✓
-10.200.50.0/28      10.200.50.0      10.200.50.15     Inside /16 ✓
-10.201.0.0/16       10.201.0.0       10.201.255.255   No
-10.202.0.0/20       10.202.0.0       10.202.15.255    No
-172.16.1.0/28       172.16.1.0       172.16.1.15      No
+CREATION ORDER (Terraform infers most of this automatically)
+-------------------------------------------------------------
+Phase 1 (parallel, no deps): VPC + bastion SA
+Phase 2 (after VPC): all subnets + all 12 firewall rules in parallel
+Phase 3 (after bastion SA + subnet): bastion SA IAM bindings
+Phase 4 (after subnets): Cloud Router
+Phase 5 (after router + subnets + bastion subnet): Cloud NAT
+Phase 6 (after bastion SA/IAM/firewall/subnet): Bastion VM
+Phase 7 (after bastion VM): IAP + osLogin IAM bindings
+Phase 8 (after GKE subnet + all firewall rules): GKE cluster (~10-15 min)
+Phase 9 (after cluster): system-pool + general-pool in parallel
 
 
 ================================================================================
-6. GKE ARCHITECTURE
+SECTION 7 — IAM SUMMARY
 ================================================================================
 
-PRIVATE CLUSTER
-────────────────
-The GKE cluster uses enable_private_nodes = true, meaning every worker node VM
-is created with ONLY an internal IP address. There is no public IP on any node.
-Nodes are unreachable from the internet regardless of firewall rules.
-
-enable_private_endpoint = false means the Kubernetes API server has a public
-endpoint (managed by Google), but access is restricted by master_authorized_networks
-to the stage VPC CIDR and bastion subnet. This is the recommended production
-configuration — it avoids requiring a VPN or special routing for kubectl while
-keeping nodes fully private.
-
-CONTROL PLANE
-──────────────
-The GKE control plane (API server, etcd, scheduler, controller manager) runs in
-a Google-managed VPC peered into your VPC at 172.16.1.0/28. You never manage
-the control plane VMs — Google handles all patching, scaling, and HA. The peered
-/28 CIDR is how your nodes communicate with the control plane.
-
-PRIVATE ENDPOINT
-─────────────────
-enable_private_endpoint = false: The API server has a public URL like:
-  https://34.x.x.x (Google-assigned IP)
-But access is controlled by master_authorized_networks. The API server is
-not accessible from any IP not in that list, even though it has a public address.
-
-MASTER AUTHORIZED NETWORKS
-────────────────────────────
-Stage master_authorized_networks:
-  10.200.0.0/16   — stage-vpc (the entire VPC CIDR; includes bastion)
-  10.200.50.0/28  — stage-bastion-subnet (explicit, belt-and-suspenders)
-
-The bastion VM at 10.200.50.x falls within 10.200.0.0/16, so the VPC-wide entry
-alone is sufficient. The explicit bastion subnet entry makes the security intent
-visible in the Terraform code and plan output.
-
-NODE POOLS
-───────────
-Two node pools are created in every environment:
-
-system-pool (stage):
-  Machine:  e2-standard-2 (2 vCPU, 8 GB RAM)
-  Disk:     100 GB pd-ssd
-  OS:       COS_CONTAINERD (Container-Optimized OS)
-  Scale:    1–2 nodes per zone (3–6 total across a/b/c)
-  Taint:    node-role/system=true:NoSchedule
-  Tags:     ximkart-stage-gke-node, gke-node, gke-system-pool
-  Labels:   node-pool=system, env=stage, managed-by=terraform
-  Autoscale strategy: max_surge=1, max_unavailable=0 (zero-downtime upgrades)
-
-general-pool (stage):
-  Machine:  e2-standard-2 (2 vCPU, 8 GB RAM)
-  Disk:     100 GB pd-ssd
-  OS:       COS_CONTAINERD
-  Scale:    1–3 nodes per zone (3–9 total)
-  No taint — accepts all application workloads
-  Tags:     ximkart-stage-gke-node, gke-node, gke-app-pool
-  Labels:   node-pool=application, env=stage, managed-by=terraform
-  Autoscale strategy: max_surge=2, max_unavailable=0
-
-AUTOSCALING
-────────────
-Both pools use the cluster autoscaler with location_policy = "BALANCED":
-  - Scale UP: when pods remain Pending due to insufficient resources
-  - Scale DOWN: when a node is underutilized for 10+ consecutive minutes
-  - BALANCED: autoscaler maintains equal node counts across all three zones
-
-MACHINE TYPES
-──────────────
-Stage uses e2-standard-2 for both pools — cost-optimized for non-production.
-Production uses e2-standard-2 for system-pool and e2-standard-4 for app-pool.
-e2-standard-4 (4 vCPU, 16 GB) was chosen to match ECS EC2 sizing for
-Java/Spring Boot services (500MB–2GB RAM per JVM, 1-2 vCPUs per service).
-
-RELEASE CHANNEL
-────────────────
-Both environments use REGULAR release channel. GKE automatically updates the
-control plane and node pools within this channel. REGULAR receives Kubernetes
-versions approximately 6 weeks after RAPID, before STABLE. Security patches
-are applied within the channel's cadence automatically.
-
-Maintenance window: Saturdays and Sundays, 22:00–06:00 UTC (03:30–11:30 IST).
-This avoids weekday disruptions.
+SERVICE ACCOUNTS
+----------------
+| SA Email                                                    | Managed By | Purpose                            |
+|-------------------------------------------------------------|------------|------------------------------------|
+| terraform-github@chaiyn-sit.iam.gserviceaccount.com         | Manual     | GitHub Actions CI/CD — WIF only    |
+| chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com   | Manual     | GKE node VM identity (stage)       |
+| chaiyn-prod-gke-nodes@chaiyn-production.iam.gserviceaccount.com | Manual | GKE node VM identity (prod)        |
+| chaiyn-stage-bastion-sa@chaiyn-sit.iam.gserviceaccount.com  | Terraform  | Bastion VM identity (stage)        |
 
 WORKLOAD IDENTITY
-──────────────────
-workload_pool = "chaiyn-sit.svc.id.goog"
-
-Workload Identity allows Kubernetes ServiceAccounts to impersonate GCP IAM
-ServiceAccounts without any JSON key files. The mapping is:
-  K8s SA "api-sa" in namespace "api"
-    → GCP SA "api-sa@chaiyn-sit.iam.gserviceaccount.com"
-    → via IAM: roles/iam.workloadIdentityUser
-       for member: serviceAccount:chaiyn-sit.svc.id.goog[api/api-sa]
-
-workload_metadata_config { mode = "GKE_METADATA" } prevents pods from accessing
-the node's raw GCE metadata server — pods can only get Workload Identity tokens
-for their bound GCP SA, not the node SA.
-
-NODE LABELS
-────────────
-All nodes get labels:
-  managed-by = terraform
-  cluster    = ximkart-stage-gke
-  env        = stage
-  node-pool  = system | application  (per pool)
-
-NODE TAGS
-──────────
-All GKE nodes get tag: ximkart-stage-gke-node
-Firewall rules target this tag — not the node IP, not the subnet CIDR.
-
-DELETION PROTECTION
-────────────────────
-Stage: deletion_protection = false (safe to recreate for testing)
-Prod:  deletion_protection = true  (terraform destroy requires changing this + re-apply first)
-
-HOW kubectl REACHES THE CLUSTER
-────────────────────────────────
-From the bastion VM:
-  kubectl is pre-configured by the startup script which runs:
-    gcloud container clusters get-credentials ximkart-stage-gke \
-      --region asia-south1 --project chaiyn-sit
-
-  This writes ~/.kube/config on the bastion with:
-    - cluster endpoint: the GKE API server public URL
-    - certificate authority: the cluster CA
-    - token exec: gke-gcloud-auth-plugin (calls GCP IAM for a short-lived token)
-    - USE_GKE_GCLOUD_AUTH_PLUGIN=True (set in /etc/bash.bashrc)
-
-  kubectl calls → GKE API server → master_authorized_networks check passes
-  (bastion IP 10.200.50.x is inside 10.200.0.0/16)
-
-WHY --internal-ip IS NEEDED IN SOME CASES
-───────────────────────────────────────────
-When running gcloud container clusters get-credentials directly from a machine
-inside the VPC but with enable_private_endpoint = false, the default behavior
-uses the public API server endpoint. This works fine from the bastion. However,
-if you ever enable enable_private_endpoint = true, all external kubectl clients
-break — you must add --internal-ip to get-credentials to use the internal endpoint
-(172.16.1.0/28). The flag is not needed in the current configuration but is
-documented here for when private endpoint is enabled in future.
-
-WHY --internal-ip causes HOME/KUBECONFIG errors
-─────────────────────────────────────────────────
-If gcloud cannot find HOME or KUBECONFIG when run as root (e.g., in the startup
-script), the get-credentials command writes kubeconfig to /root/.kube/config but
-the current user's environment points elsewhere. Solution: the startup script
-copies /root/.kube/config to /etc/skel/.kube/config so every OS Login user
-receives the kubeconfig on their first login.
-
-
-================================================================================
-7. BASTION ARCHITECTURE
-================================================================================
-
-WHY BASTION EXISTS
-───────────────────
-The GKE API server is locked to master_authorized_networks = [VPC CIDR]. No
-engineer laptop IP is in that list — laptop IPs change (home, office, VPN,
-travel) and maintaining them in tfvars is error-prone. Laptop IPs also appear
-in Terraform state and PR history as plaintext.
-
-The bastion solves this:
-  1. Bastion VM always has a stable private IP inside the VPC (10.200.50.x)
-  2. master_authorized_networks contains VPC CIDR — bastion always passes
-  3. Engineers SSH into bastion via IAP (authenticated by GCP IAM)
-  4. kubectl commands run on the bastion, never on the laptop
-  5. Laptop IP management disappears entirely
-
-WHY NO PUBLIC IP
-─────────────────
-The bastion VM has no access_config block in its network_interface — GCP
-therefore assigns no public IP. The VM is completely unreachable from the
-internet. Direct SSH from any public IP is impossible by design.
-
-HOW IAP WORKS
-──────────────
-IAP (Identity-Aware Proxy) TCP Tunneling is a Google service that acts as an
-authenticated proxy for TCP connections:
-
-  1. Engineer runs:
-       gcloud compute ssh ximkart-stage-bastion --tunnel-through-iap
-
-  2. gcloud opens an HTTPS connection to iap.googleapis.com
-
-  3. IAP checks: does this GCP identity have roles/iap.tunnelResourceAccessor
-     on the specific VM instance? (Scoped to the instance, not project-wide)
-     - If NO: HTTP 403 returned before any TCP packet reaches the VM
-     - If YES: IAP opens a TCP tunnel from Google's proxy to the VM's port 22
-
-  4. The source IP that the VM's firewall sees is from 35.235.240.0/20
-     (Google's IAP forwarding range), not the engineer's laptop IP.
-     The firewall rule ximkart-stage-bastion-allow-iap-ssh allows only this range.
-
-  5. IAP writes a Cloud Audit Log entry for every session:
-     who, when, from where, to which VM
+-----------------
+  Pool: chaiyn-sit.svc.id.goog
+  Allows Kubernetes service accounts to impersonate GCP IAM service accounts.
+  Eliminates JSON key files for application-level GCP access.
+  Example: K8s SA "api-sa" in namespace "api" → GCP SA "api-sa@chaiyn-sit.iam.gserviceaccount.com"
 
 OS LOGIN
-─────────────
-enable-oslogin = "TRUE" in VM metadata replaces SSH key management with GCP
-IAM identity. When an engineer SSHs via IAP:
-  - Google creates a Linux user account from their GCP identity
-    (e.g., devashish_prajapat_ankercloud_com)
-  - No SSH key files are needed or checked
-  - Access is controlled by roles/compute.osAdminLogin on the instance
-  - Sudo access requires osAdminLogin (vs compute.osLogin which is SSH-only)
-
-IAM
-────
-Three IAM bindings are created per ops user identity:
-
-1. google_iap_tunnel_instance_iam_member
-   Role:    roles/iap.tunnelResourceAccessor
-   Member:  user:devashish.prajapat@ankercloud.com
-   Scope:   This specific VM instance (not project-wide)
-   Purpose: Gate that allows IAP tunnel to open. Without this, gcloud returns
-            HTTP 403 immediately.
-
-2. google_compute_instance_iam_member
-   Role:    roles/compute.osAdminLogin
-   Member:  user:devashish.prajapat@ankercloud.com
-   Scope:   This specific VM instance
-   Purpose: Allows SSH login as sudoer via OS Login. Without this, the IAP
-            tunnel opens but SSH authentication fails.
-
-3. google_service_account_iam_member
-   Role:    roles/iam.serviceAccountUser
-   Member:  user:devashish.prajapat@ankercloud.com
-   Scope:   The bastion service account only
-   Purpose: OS Login on a VM with a custom service account requires the SSH
-            user to have serviceAccountUser on that SA. Without this, gcloud
-            compute ssh fails at the "authenticating" step.
-
-SERVICE ACCOUNT
-────────────────
-Name:  ximkart-stage-bastion-sa@chaiyn-sit.iam.gserviceaccount.com
-Roles assigned at project level:
-  roles/container.developer   — run kubectl (deploy, exec, logs, port-forward)
-  roles/logging.logWriter     — write startup script logs to Cloud Logging
-  roles/monitoring.metricWriter — write VM metrics to Cloud Monitoring
-
-The SA does NOT have cluster-admin, storage, networking, or IAM roles. Engineers
-who need elevated access run `gcloud auth login` inside the bastion to authenticate
-as themselves, rather than relying on the SA.
-
-STARTUP SCRIPT
-───────────────
-Runs once on first boot. Log file: /var/log/bastion-startup.log
-
-The script installs:
-  1. System tools: curl, gnupg, apt-transport-https, git, jq, unzip,
-                   bash-completion, lsb-release
-  2. google-cloud-cli           — gcloud command-line tool
-  3. google-cloud-cli-gke-gcloud-auth-plugin — required by kubectl for GKE auth
-  4. kubectl                    — Kubernetes CLI
-  5. terraform                  — Terraform CLI (from Hashicorp apt repo)
-
-Shell environment configured for all users (/etc/bash.bashrc):
-  export USE_GKE_GCLOUD_AUTH_PLUGIN=True  (required for kubectl GKE auth)
-  bash completion for terraform
-
-Pre-fetches GKE credentials:
-  gcloud container clusters get-credentials ximkart-stage-gke \
-    --region asia-south1 --project chaiyn-sit
-  Writes to /root/.kube/config
-  Copies to /etc/skel/.kube/config (inherited by every OS Login user)
-
-INSTALLED SOFTWARE ON BASTION
-───────────────────────────────
-  gcloud CLI (google-cloud-cli)         — GCP operations
-  gke-gcloud-auth-plugin                — kubectl authentication token provider
-  kubectl                               — Kubernetes cluster operations
-  terraform                             — Infrastructure changes from bastion
-  git, jq, curl, unzip                  — Utility tools
-
-HOW BASTION ACCESSES THE CLUSTER
-──────────────────────────────────
-  1. Startup script ran get-credentials → ~/.kube/config exists
-  2. USE_GKE_GCLOUD_AUTH_PLUGIN=True → kubectl uses gke-gcloud-auth-plugin
-  3. gke-gcloud-auth-plugin calls GCP IAM using the bastion SA credentials
-     (or engineer's personal credentials if they ran gcloud auth login)
-  4. Gets a short-lived token for the Kubernetes API
-  5. kubectl sends request to API server (172.16.1.0/28 / public URL)
-  6. Firewall rule bastion-to-gke-master ALLOWS TCP 443 to 172.16.1.0/28
-  7. master_authorized_networks ALLOWS 10.200.50.x (inside 10.200.0.0/16)
-  8. API server authenticates and responds
-
-HOW ENGINEERS CONNECT
-──────────────────────
-Complete connection flow from developer laptop:
-
-  DEVELOPER LAPTOP
-       │
-       │  Step 1: Authenticate (once per session)
-       │  gcloud auth login  OR  gcloud auth application-default login
-       │
-       │  Step 2: SSH via IAP
-       │  gcloud compute ssh ximkart-stage-bastion \
-       │    --zone=asia-south1-a \
-       │    --project=chaiyn-sit \
-       │    --tunnel-through-iap
-       ▼
-  GCP IAP PROXY (35.235.240.0/20)
-       │  Validates: iap.tunnelResourceAccessor on this VM instance? YES
-       │  Opens TCP tunnel to bastion:22
-       ▼
-  BASTION VM (10.200.50.x, no public IP, asia-south1-a)
-       │  OS Login: creates Linux user from GCP identity
-       │  osAdminLogin: grants sudo
-       │  kubectl already configured
-       │
-       │  Step 3: Use kubectl (pre-configured, no extra steps needed)
-       │  kubectl get nodes
-       │  kubectl get pods -A
-       │  kubectl logs <pod>
-       │  kubectl exec -it <pod> -- bash
-       │
-       │  Step 4: (Optional) Authenticate as yourself for elevated gcloud access
-       │  gcloud auth login
-       ▼
-  GKE API SERVER (172.16.1.0/28)
-       │  masterAuthorizedNetworks check: 10.200.50.x ∈ 10.200.0.0/16 ✓
-       │  TLS + token auth
-       ▼
-  KUBERNETES CLUSTER (ximkart-stage-gke)
+--------
+  enable-oslogin=TRUE on bastion VM replaces SSH key management with IAM identity.
+  Access controlled by compute.osAdminLogin IAM role (instance-scoped).
+  Revoke the role → access immediately removed. No key rotation needed.
 
 
 ================================================================================
-8. FIREWALL RULES
+SECTION 8 — TERRAFORM BEST PRACTICES REVIEW
 ================================================================================
 
-GKE NODE RULES (tag: ximkart-stage-gke-node)
-──────────────────────────────────────────────
+ISSUES FOUND — MUST FIX BEFORE GITHUB PUSH
+-------------------------------------------
 
-RULE 1: ximkart-stage-gke-master-to-nodes
-  Direction:   INGRESS
-  Priority:    1000
-  Source:      172.16.1.0/28 (GKE control plane CIDR)
-  Target tag:  ximkart-stage-gke-node
-  Ports:       TCP 443, 8443, 9443, 10250, 15017
-  Logging:     INCLUDE_ALL_METADATA
-  Purpose:     Allows the control plane to communicate with kubelet APIs on nodes.
-  Traffic flow: GKE API server → node:10250 (kubelet health, exec, logs)
-                GKE API server → node:443 (admission webhooks)
-                GKE API server → node:8443 (metrics server webhook)
-  What breaks without it: kubectl logs, exec, port-forward stop working.
-                          Pod health checks fail. Rolling deployments stall.
+CRITICAL — Files that must NOT be committed:
 
-RULE 2: ximkart-stage-gke-nodes-to-nodes
-  Direction:   INGRESS
-  Priority:    1000
-  Source:      10.200.28.0/22 (GKE node subnet)
-  Target tag:  ximkart-stage-gke-node
-  Protocols:   TCP all ports, UDP all ports, ICMP
-  Logging:     INCLUDE_ALL_METADATA
-  Purpose:     Node-to-node communication for DaemonSets, kubelet sync,
-               Cilium peer health checks across zones.
-  Traffic flow: node(a-zone) → node(b-zone) via primary node IPs
-  What breaks without it: Cross-node DaemonSet communication fails.
-                          Cilium agent health checks fail.
+  1. terraform.tfstate (at repository root)
+     A Terraform state file is present at the repository root. This file contains
+     sensitive resource attributes including base64-encoded TLS certificates
+     (gke_cluster_ca_certificate) and cluster endpoint IPs. It belongs in the
+     GCS backend, NOT in Git.
+     Action: DELETE this file from the repo. Add *.tfstate to .gitignore if not present.
+     Status: *.tfstate is already in .gitignore — this file must not be staged.
 
-RULE 3: ximkart-stage-gke-pods-to-pods
-  Direction:   INGRESS
-  Priority:    1000
-  Source:      10.201.0.0/16 (pod secondary range)
-  Target tag:  ximkart-stage-gke-node
-  Protocols:   TCP all ports, UDP all ports, ICMP
-  Logging:     INCLUDE_ALL_METADATA
-  Purpose:     Pod-to-pod traffic. Even though VPC-native routes pod IPs
-               directly, the GCP firewall still checks source IP as packets
-               enter the node NIC. Source appears as pod IP from 10.201.x.x.
-  Traffic flow: pod(node-A) → node-B NIC → pod(node-B)
-  What breaks without it: All cross-node pod-to-pod traffic blocked.
-                          Services backed by pods on different nodes fail.
-                          Most impactful rule to lose.
+  2. terraform/environments/stage/tfplan
+     Binary Terraform plan file. Contains sensitive infrastructure details.
+     File size: 25,671 bytes. Must not be committed.
+     Action: Delete this file. It is already covered by *.tfplan in .gitignore
+             but it appears as an untracked file — verify it is not staged.
 
-RULE 4: ximkart-stage-gke-allow-health-checks
-  Direction:   INGRESS
-  Priority:    1000
-  Source:      35.191.0.0/16, 130.211.0.0/22 (GCP LB health check ranges)
-  Target tag:  ximkart-stage-gke-node
-  Protocols:   TCP all ports
-  Logging:     INCLUDE_ALL_METADATA
-  Purpose:     GCP load balancers probe node health check ports from these
-               fixed Google-owned ranges.
-  Traffic flow: GCP LB infrastructure → node health check port
-  What breaks without it: Load balancer marks all backends unhealthy.
-                          All externally-exposed services become unreachable.
-                          Silent failure (pods healthy, no external traffic).
+  3. terraform/environments/stage/bastion.tfplan
+     Binary Terraform plan file (bastion-specific). File size: 70,523 bytes.
+     Action: Delete this file.
 
-RULE 5: ximkart-stage-gke-nodes-to-master
-  Direction:   EGRESS
-  Priority:    1000
-  Destination: 172.16.1.0/28 (GKE control plane)
-  Target tag:  ximkart-stage-gke-node
-  Ports:       TCP 443, 10250
-  Purpose:     Allows nodes to register with the API server, report status,
-               receive scheduling decisions.
-  Traffic flow: node → API server (TCP 443) at startup and continuously
-  What breaks without it: Nodes cannot join cluster. Existing nodes become
-                          NotReady. No new pods schedulable.
+  4. terraform/environments/stage/terraform.tfvars
+     Contains real project_id, real node service account email, and real
+     ops_user_identity. *.tfvars is in .gitignore — do not force-commit it.
 
-RULE 6: ximkart-stage-gke-nodes-to-google-apis
-  Direction:   EGRESS
-  Priority:    1000
-  Destination: 199.36.153.4/30, 199.36.153.8/30, 34.126.0.0/18
-  Target tag:  ximkart-stage-gke-node
-  Ports:       TCP 443
-  Purpose:     Private Google Access. Routes traffic to Cloud Logging,
-               Cloud Monitoring, Artifact Registry, GCS through Google's
-               internal network. Never reaches public internet.
-  Traffic flow: node → PGA VIPs (Google internal) → Google API endpoint
-  What breaks without it: Logs stop flowing to Cloud Logging. Metrics stop.
-                          Image pulls from Artifact Registry fail.
+  5. terraform/environments/prod/terraform.tfvars
+     Same as above for prod. Contains real project_id, SA emails, user identity.
 
-RULE 7: ximkart-stage-gke-nodes-internet-egress
-  Direction:   EGRESS
-  Priority:    1100 (lower than rule 6 at 1000 — evaluated after PGA rule)
-  Destination: 0.0.0.0/0
-  Target tag:  ximkart-stage-gke-node
-  Ports:       TCP 80, 443
-  Purpose:     Internet egress via Cloud NAT for public container registries.
-               Lower priority means Google API traffic (rule 6) takes PGA
-               path before falling through to this internet path.
-  Traffic flow: node → Cloud NAT (src NATted to ephemeral IP) → internet
-  What breaks without it: Image pulls from Docker Hub / GitHub Container
-                          Registry fail.
+  6. gcm-diagnose.log (at repository root)
+     GCM (Git Credential Manager) diagnostic log. Contains no secrets but is
+     machine-specific noise. Should not be in the repository.
+     Action: Delete this file. Add gcm-diagnose.log to .gitignore.
 
-RULE 8: ximkart-stage-gke-deny-all-ingress
-  Direction:   INGRESS
-  Priority:    65534 (evaluated last — only if no other rule matched)
-  Source:      0.0.0.0/0
-  Target tag:  ximkart-stage-gke-node
-  Action:      DENY all protocols
-  Logging:     INCLUDE_ALL_METADATA
-  Purpose:     Explicit default deny. GCP has an implicit deny but it produces
-               no log entries. This rule ensures every denied packet is logged
-               to Cloud Logging with source IP, destination, port, and identity.
-  What breaks without it: Nothing functionally — GCP implicit deny still blocks
-                          traffic. But all unauthorized access attempts are
-                          invisible (no audit log).
+ISSUES — STALE NAMING (FIXED)
 
-BASTION RULES (tag: bastion-host)
-──────────────────────────────────
+  7. prod/main.tf — description strings updated to chaiyn:
+       description = "Production VPC — chaiyn GKE platform..."
+       description = "GKE node subnet — primary nodes subnet for chaiyn-gke-prod"
+       description = "Private regional GKE cluster — chaiyn production..."
+     Status: FIXED
 
-RULE 9: ximkart-stage-bastion-allow-iap-ssh
-  Direction:   INGRESS
-  Priority:    1000
-  Source:      35.235.240.0/20 (GCP IAP TCP forwarding proxy range)
-  Target tag:  bastion-host
-  Ports:       TCP 22
-  Logging:     INCLUDE_ALL_METADATA
-  Purpose:     Allows SSH only from GCP's IAP proxy. The bastion has no public
-               IP so direct internet SSH is impossible. Even if attempted, source
-               IP would not be 35.235.240.0/20 and would be blocked.
-  Traffic flow: Engineer → IAP proxy (35.235.240.0/20) → bastion:22
-  What breaks without it: IAP tunnel authenticates successfully but TCP
-                          connection times out ("Connection timed out").
+  8. prod/variables.tf — all defaults updated to chaiyn-* names:
+       vpc_name:              "chaiyn-prod-vpc"
+       gke_node_subnet_name:  "chaiyn-prod-gke-nodes"
+       future_subnet_name:    "chaiyn-prod-reserved"
+       router_name:           "chaiyn-prod-router"
+       nat_name:              "chaiyn-prod-nat"
+       cluster_name:          "chaiyn-gke-prod"
+       node_tags:             ["chaiyn-prod-gke-node"]
+       node_labels cluster:   "chaiyn-gke-prod"
+     Status: FIXED
 
-RULE 10: ximkart-stage-bastion-to-gke-master
-  Direction:   EGRESS
-  Priority:    1000
-  Destination: 172.16.1.0/28 (GKE control plane)
-  Target tag:  bastion-host
-  Ports:       TCP 443
-  Purpose:     Allows kubectl from bastion to reach GKE API server.
-               Control plane VPC is peered — traffic takes peered VPC path.
-  Traffic flow: bastion → GKE API server (172.16.1.x:443)
-  What breaks without it: All kubectl commands time out or return
-                          "connection refused".
+  9. prod/terraform.tfvars.example — all names updated to chaiyn-*:
+       vpc_name, gke_node_subnet_name, cluster_name, node_tags, node_labels, node_service_account
+     Status: FIXED
 
-RULE 11: ximkart-stage-bastion-to-google-apis
-  Direction:   EGRESS
-  Priority:    1000
-  Destination: 199.36.153.4/30, 199.36.153.8/30, 34.126.0.0/18
-  Target tag:  bastion-host
-  Ports:       TCP 443
-  Purpose:     Allows gcloud, kubectl, terraform to call Google APIs
-               (GKE API, IAM API, GCS for state, Cloud Logging). Uses
-               Private Google Access — stays within Google's network.
-  Traffic flow: bastion → PGA VIPs → Google APIs (internal path)
-  Priority is lower (1000) than internet egress (1100): Google API traffic
-  matches this rule first and takes PGA path.
-  What breaks without it: gcloud auth, kubectl auth, terraform state access
-                          all fail. Bastion becomes unusable.
+  10. stage/main.tf — bastion CIDR comment and block comments updated to 10.200.50.0/28
+      Status: FIXED
 
-RULE 12: ximkart-stage-bastion-internet-egress
-  Direction:   EGRESS
-  Priority:    1100
-  Destination: 0.0.0.0/0
-  Target tag:  bastion-host
-  Ports:       TCP 80, 443
-  Purpose:     Startup script needs internet to download packages from:
-               apt Debian mirrors (apt-get update), packages.cloud.google.com
-               (gcloud repo), apt.releases.hashicorp.com (terraform repo).
-               These are NOT reachable via Private Google Access.
-  Traffic flow: bastion → Cloud NAT (NATs bastion IP) → package mirrors
-  Note:        After startup script completes, this rule can be removed to
-               harden egress to Google APIs only. Required for apt-get upgrade.
-  What breaks without it: Startup script fails. gcloud/kubectl/terraform
-                          not installed. Bastion is non-functional after first boot.
+  11. stage/variables.tf master_authorized_networks default and bastion_subnet_cidr
+      default both updated to 10.200.50.0/28
+      stage/terraform.tfvars.example updated to 10.200.50.0/28
+      stage/outputs.tf bastion_internal_ip description updated to 10.200.50.0/28
+      Status: FIXED
+
+ISSUES — CI/CD WORKFLOW (hardcoded values)
+
+  12. .github/workflows/terraform-apply.yml line 33-34:
+      workload_identity_provider and service_account are HARDCODED:
+        projects/336480893213/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+        terraform-github@chaiyn-sit.iam.gserviceaccount.com
+      These should be repository variables (vars.WIF_PROVIDER, vars.SERVICE_ACCOUNT)
+      as done in stage.yaml. Hardcoding prevents reuse across environments.
+
+  13. .github/workflows/terraform-apply.yml lines 45-46, 59, 90:
+      GCS bucket "chaiyn-tf-state" is hardcoded. Should be vars.TF_STATE_BUCKET.
+      node_service_account "chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
+      is hardcoded. Should be a variable.
+
+  14. .github/workflows/stage.yaml line 24:
+      TF_VAR_ops_user_identity is hardcoded to "user:devashish.prajapat@ankercloud.com"
+      This should be vars.OPS_USER_IDENTITY.
+
+  15. .github/workflows/stage.yaml — Plan step (lines 70-89):
+      The exit-code detection logic is commented out. As a result, terraform apply
+      runs unconditionally after every plan — even when there are no changes.
+      The terraform-apply.yml has the correct conditional logic (result == 'changes').
+      stage.yaml should be updated to match.
+
+ISSUES — MISSING VARIABLES (prod environment)
+
+  16. prod/variables.tf is missing bastion-related variables:
+      bastion_name, bastion_tag, bastion_sa_id, bastion_zone, bastion_machine_type,
+      bastion_boot_image, bastion_disk_size_gb, bastion_subnet_cidr, ops_user_identity.
+      These exist in prod/terraform.tfvars but there is no corresponding variable
+      declaration — they will cause errors when the bastion module is added to prod.
+      Action: Add variable declarations to prod/variables.tf before wiring bastion module.
+
+  17. prod/main.tf does not include module "bastion" — the bastion module is not
+      wired for production despite prod/terraform.tfvars defining all bastion values.
+      This is intentional/pending, but should be documented explicitly in main.tf.
+
+MINOR ISSUES
+
+  18. prod/main.tf — module gke does not pass system_pool_disk_type, system_pool_disk_size_gb,
+      app_pool_disk_type, app_pool_disk_size_gb. These will use module defaults
+      (pd-balanced, 50 GB). Stage passes all four explicitly. For consistency and
+      explicitness, prod should pass these too.
+
+  19. vpc/variables.tf — description default says "Production VPC for GKE workloads"
+      but this module is also used for stage. The default should be generic or
+      overridden at call site (it is overridden, so functionally correct).
+
+  20. bastion/variables.tf — default for bastion_name and bastion_sa_id references
+      "chaiyn-stage-bastion" — stage-specific defaults in a shared module.
+      Defaults should be generic or empty.
+
+SECURITY OBSERVATIONS
+
+  Good:
+  - No service account JSON key files anywhere in the repository
+  - Workload Identity Federation used for CI/CD authentication
+  - All GKE nodes are private (no public IPs)
+  - Bastion has no public IP — IAP-only access
+  - All IAM bindings for bastion are instance-scoped (not project-wide)
+  - OS Login replaces SSH key management
+  - Shielded VMs on both bastion and GKE nodes
+  - Legacy metadata API disabled
+  - GKE_METADATA mode prevents pods from stealing node SA tokens
+  - Explicit deny-all ingress firewall rule with logging
+  - Binary Authorization is present (DISABLED — document Phase 2 enablement)
+
+  Concerns:
+  - terraform.tfstate at repository root contains cluster CA certificate (base64)
+    and cluster endpoint — must not be pushed
+  - Internet egress firewall rule (TCP 80/443) on bastion is permanent in the
+    Terraform config. Comment says "can be removed after first boot" but there is
+    no mechanism to remove it automatically. This is a known trade-off.
+  - ops_user_identity hardcoded in stage.yaml — a personal email address in a CI
+    configuration is a maintenance risk (person leaves, email changes).
 
 
 ================================================================================
-9. IAM DOCUMENTATION
+SECTION 9 — DEPLOYMENT GUIDE
 ================================================================================
 
-SERVICE ACCOUNT SUMMARY
-────────────────────────
-Three service accounts are used. They serve completely different purposes and
-must not be confused with each other.
-
-| SA Email                                              | Managed By  | Attached To          | Purpose                                    |
-|-------------------------------------------------------|-------------|----------------------|--------------------------------------------|
-| terraform-github@chaiyn-sit.iam.gserviceaccount.com   | Manual      | Nothing (CI/CD only) | GitHub Actions runs terraform plan/apply   |
-| ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com | Manual | GKE node VMs        | Node identity, log/metric/registry access  |
-| ximkart-stage-bastion-sa@chaiyn-sit.iam.gserviceaccount.com | Terraform | Bastion VM only   | Bastion identity, kubectl access           |
-
-All three must exist before the first terraform apply.
-  - terraform-github: must exist so GitHub Actions can authenticate at all.
-  - ximkart-stage-gke-nodes: referenced by terraform.tfvars as node_service_account;
-    Terraform will error if this SA does not exist when creating node pools.
-  - ximkart-stage-bastion-sa: created BY Terraform (google_service_account.bastion);
-    no manual pre-creation needed.
-
-WHY terraform-github IS NOT MANAGED BY TERRAFORM
-──────────────────────────────────────────────────
-Terraform cannot create the credential it uses to authenticate itself. The
-terraform-github SA is the identity that runs Terraform. If Terraform tried to
-create it, it would need to already be authenticated — a circular dependency.
-This SA must be created manually by a GCP Owner before any deployment can run.
-
-BASTION SERVICE ACCOUNT (google_service_account.bastion)
-──────────────────────────────────────────────────────────
-Account ID:   ximkart-stage-bastion-sa
-Email:        ximkart-stage-bastion-sa@chaiyn-sit.iam.gserviceaccount.com
-Scope:        Attached to the bastion VM instance
-Managed by:   Terraform (created in bastion module)
-
-Why it exists: VMs in GCP run as a service account. Using the default Compute SA
-(which has broad project access) is a security anti-pattern. A dedicated SA with
-only the required roles reduces blast radius if the bastion is compromised.
-
-Roles granted (project-level):
-
-  roles/container.developer
-    Why: Allows kubectl operations — deploying workloads, reading pod logs,
-         exec into pods, viewing cluster resources. This is the minimum role
-         that allows a useful kubectl experience.
-    Least privilege: Does NOT grant cluster-admin, cannot modify cluster config,
-    cannot delete namespaces or cluster-level resources.
-
-  roles/logging.logWriter
-    Why: Allows the startup script and VM agents to write logs to Cloud Logging.
-         Without this, /var/log/bastion-startup.log is local only — not visible
-         in the GCP Logging console.
-    Least privilege: Write-only. Cannot read other resources' logs.
-
-  roles/monitoring.metricWriter
-    Why: Allows the Cloud Monitoring agent on the VM to write CPU, memory,
-         disk metrics. Enables VM health visibility in Cloud Monitoring.
-    Least privilege: Write-only. Cannot read metrics or create dashboards.
-
-OPS USER IAM BINDINGS
-──────────────────────
-User: user:devashish.prajapat@ankercloud.com (set via ops_user_identity variable)
-
-All three bindings are INSTANCE-SCOPED, not project-wide:
-
-1. google_iap_tunnel_instance_iam_member
-   Role:   roles/iap.tunnelResourceAccessor
-   Scope:  The specific bastion VM instance
-   Why:    The gate for IAP TCP Tunneling. Without this, IAP returns HTTP 403
-           before any TCP connection is opened. Instance-scoped means this user
-           can ONLY IAP-tunnel to this VM, not any other VM in the project.
-
-2. google_compute_instance_iam_member
-   Role:   roles/compute.osAdminLogin
-   Scope:  The specific bastion VM instance
-   Why:    Grants SSH login + sudo via OS Login. Instance-scoped means this
-           user cannot SSH into any other VM using this binding.
-           (Use compute.osLogin instead if sudo is not needed.)
-
-3. google_service_account_iam_member
-   Role:   roles/iam.serviceAccountUser
-   Scope:  The bastion SA only (not all SAs in the project)
-   Why:    OS Login on a VM with a custom SA requires the connecting user to
-           have serviceAccountUser on that SA. Without this, SSH authentication
-           succeeds but session setup fails with a cryptic "authenticating" error.
-
-WHY ALL BINDINGS ARE INSTANCE-SCOPED (not project-wide)
-─────────────────────────────────────────────────────────
-Project-wide IAP accessor would let the ops user tunnel to ANY VM in the project.
-Project-wide osAdminLogin would let the ops user SSH into any VM. Instance-scoped
-bindings mean a compromised credential can only access this one bastion VM —
-the minimum required footprint.
-
-GKE NODE SERVICE ACCOUNT (pre-created manually, not managed by Terraform)
-──────────────────────────────────────────────────────────────────────────
-Email:      ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-Managed by: Manual (must exist before first terraform apply)
-Attached to: All GKE worker node VMs (set via node_service_account in terraform.tfvars)
-
-Purpose:
-  This SA is the GCP identity of every GKE node VM. It is used by:
-    - The GKE node agent to push container and system logs to Cloud Logging
-    - The Ops Agent to push CPU/memory/disk metrics to Cloud Monitoring
-    - containerd (via the node) to pull images from Artifact Registry
-  It is NOT used by application pods. Application-level GCP permissions are
-  granted via Workload Identity bindings (per-namespace, per-SA, not via node SA).
-
-Why pre-created:
-  Terraform references this SA email in terraform.tfvars as node_service_account.
-  GKE's node pool resource requires the SA to exist at apply time. Terraform
-  does not create this SA — doing so would create a circular ownership problem
-  (the SA used to RUN Terraform is different from the SA it manages for nodes).
-
-Roles required:
-  roles/logging.logWriter       — nodes push container/system logs to Cloud Logging
-  roles/monitoring.metricWriter — nodes push metrics to Cloud Monitoring
-  roles/monitoring.viewer       — nodes can read monitoring data (for some agents)
-  roles/artifactregistry.reader — nodes pull container images from Artifact Registry
-
-Creation commands: See Section 16 (Pre-deployment Checklist) or Section 15 (Commands).
-
-CI/CD SERVICE ACCOUNT (pre-created manually, not managed by Terraform)
-───────────────────────────────────────────────────────────────────────
-Email:      terraform-github@chaiyn-sit.iam.gserviceaccount.com
-Managed by: Manual (must exist before the first GitHub Actions run)
-Attached to: Nothing — used exclusively by GitHub Actions via WIF, never attached to a VM
-
-Purpose:
-  This SA is impersonated by GitHub Actions through Workload Identity Federation.
-  Every time GitHub Actions runs terraform plan or terraform apply, it:
-    1. Presents its GitHub OIDC token to GCP's WIF endpoint
-    2. WIF validates the token and issues a short-lived GCP credential
-    3. The credential is scoped to this SA
-    4. Terraform uses this credential to create/modify GCP resources
-
-  This SA has NO relationship to any VM, GKE node, or the bastion host. It is a
-  pure CI/CD execution identity that exists only to run Terraform operations.
-
-Why not managed by Terraform:
-  Terraform cannot create the identity it authenticates as. The terraform-github
-  SA must already exist when the first `terraform apply` runs — it is the chicken
-  that must exist before the egg. Creating it is a one-time manual step by a
-  GCP Owner.
-
-Roles required (grant these manually during initial setup):
-  roles/compute.networkAdmin            — create VPC, subnets, firewall rules
-  roles/compute.securityAdmin           — create firewall rules
-  roles/container.admin                 — create/manage GKE clusters and node pools
-  roles/iam.serviceAccountAdmin         — create the bastion SA via Terraform
-  roles/iam.serviceAccountUser          — use node SA when creating node pools
-  roles/logging.admin                   — configure logging on cluster
-  roles/monitoring.admin                — configure monitoring on cluster
-  roles/resourcemanager.projectIamAdmin — create IAM bindings (bastion, WI, etc.)
-  roles/storage.admin                   — read/write GCS state bucket
-
-Note: roles/storage.admin can be scoped to the state bucket only (bucket-level
-IAM) rather than project-wide, which is the preferred least-privilege approach.
-
-OS LOGIN SUMMARY
-─────────────────
-OS Login replaces SSH key management on the bastion:
-  - No authorized_keys files to manage or rotate
-  - Access is controlled by IAM (revoke a role → access immediately revoked)
-  - Each engineer gets a unique Linux username derived from their GCP identity
-  - All SSH sessions are logged in Cloud Audit Logs
-  - enable-oslogin = "TRUE" set in VM metadata activates this
-
-
-================================================================================
-10. CLOUD NAT
-================================================================================
-
-WHY NAT EXISTS
-───────────────
-GKE nodes have enable_private_nodes = true — they have no public IPs. Without
-Cloud NAT, nodes cannot make outbound connections to the internet. This would
-prevent:
-  - Pulling container images from Docker Hub, GitHub Container Registry
-  - Package downloads (apt-get on nodes)
-  - Any application pods calling external APIs
-
-Cloud NAT provides outbound-only internet access: nodes initiate connections
-outbound, internet hosts cannot initiate connections inbound to nodes.
-
-WHICH SUBNETS USE IT
-─────────────────────
-Stage NAT is scoped to LIST_OF_SUBNETWORKS:
-  1. GKE node subnet (10.200.28.0/22) — nodes need internet for image pulls
-  2. Bastion subnet (10.200.50.0/28)  — bastion needs internet for startup script
-
-The reserved subnet (10.200.40.0/24) is NOT in NAT scope — intentionally has
-no internet access until explicitly added.
-
-HOW PRIVATE INSTANCES ACCESS THE INTERNET
-───────────────────────────────────────────
-Complete outbound NAT traffic flow:
-
-Pod sends packet to external.example.com:443
-      │
-      ▼ (pod IP: 10.201.x.x)
-Node NIC receives packet (Cilium rewrites src to node primary IP: 10.200.28.x)
-      │
-      ▼
-GCP firewall evaluates egress:
-  dest=external.example.com → not in PGA ranges → falls to rule 7
-  Rule 7 (priority 1100): ALLOW TCP 443 to 0.0.0.0/0
-      │
-      ▼
-Cloud Router/NAT sees packet from 10.200.28.x (in scoped subnet)
-  Creates port-mapped state entry for return traffic
-  Translates src=10.200.28.x → ephemeral public IP (Google-assigned)
-      │
-      ▼
-Packet sent to internet with public source IP
-      │ (return path)
-      ▼
-Response arrives dst=ephemeral-public-IP
-  Cloud NAT matches state entry
-  Translates dst back to 10.200.28.x
-      │
-      ▼
-Delivered to node → Cilium → pod
-
-TRAFFIC FLOW — NODES TO GOOGLE APIS (does NOT use Cloud NAT)
-──────────────────────────────────────────────────────────────
-When a node or pod calls storage.googleapis.com or container.googleapis.com:
-
-  DNS lookup: storage.googleapis.com
-    → subnet has private_ip_google_access = true
-    → DNS returns 199.36.153.8 (private.googleapis.com VIP)
-    (NOT a public IP — traffic stays on Google's network)
-
-  GCP firewall evaluates egress:
-    dest=199.36.153.8 → matches rule 6 (priority 1000, PGA VIPs)
-    Rule 6 matches BEFORE rule 7 (internet egress at 1100)
-    → ALLOW TCP 443
-
-  Traffic routes to Google's internal API endpoint
-  Never translated by Cloud NAT
-  Never leaves Google's network
-
-This is why priority 1000 for the PGA rule and 1100 for internet egress matters:
-Google API traffic takes the more secure private path automatically.
-
-DYNAMIC PORT ALLOCATION
-────────────────────────
-min_ports_per_vm = 64: each node gets at least 64 NAT ports reserved.
-enable_dynamic_port_allocation = true: nodes can borrow additional ports beyond
-the minimum during traffic spikes, up to the maximum available on the NAT IP.
-This prevents port exhaustion errors (visible in Cloud NAT Monitoring) during
-traffic bursts without over-provisioning ports statically.
-
-
-================================================================================
-11. TERRAFORM MODULE DEPENDENCY GRAPH
-================================================================================
-
-MODULE DEPENDENCY CHAIN (stage)
-─────────────────────────────────
-
-module.vpc
-    │
-    │  Outputs: vpc_id (self-link), vpc_name
-    │  Used by: all other modules
-    │
-    ├──► module.subnets
-    │       Needs: vpc_id (to attach subnets to VPC)
-    │       Creates: ximkart-stage-gke-nodes, ximkart-stage-reserved
-    │       Outputs: subnet_ids map (name → self-link), subnet_cidrs
-    │       Used by: module.nat (subnet self-link), module.gke (subnet self-link)
-    │
-    ├──► module.bastion
-    │       Needs: vpc_name (for firewall rules and subnet)
-    │       Creates: bastion-subnet, SA, IAM, firewall rules, VM
-    │       Outputs: bastion_subnet_self_link (used by module.nat)
-    │                bastion_internal_ip, bastion_sa_email, ssh_command
-    │
-    ├──► module.nat
-    │       Needs: vpc_id (router attachment)
-    │              subnet_ids[gke-nodes] (NAT scope)
-    │              bastion_subnet_self_link (NAT scope)
-    │       Depends on: module.subnets, module.bastion
-    │       Creates: Cloud Router, Cloud NAT
-    │
-    ├──► module.firewall
-    │       Needs: vpc_name (attach rules to VPC)
-    │              cluster_name (rule name prefix)
-    │              node_tags (rule targets)
-    │              master_ipv4_cidr_block (rule source/dest CIDRs)
-    │              node_subnet_cidr (rule source CIDR)
-    │              pods_cidr (rule source CIDR)
-    │       Depends on: module.vpc
-    │       Creates: 8 google_compute_firewall resources
-    │
-    └──► module.gke
-            Needs: vpc_id (network reference)
-                   subnet_ids[gke-nodes] (subnetwork reference)
-                   pods_secondary_range_name (secondary range for pods)
-                   services_secondary_range_name (secondary range for services)
-            Depends on: module.subnets (for subnet self-link and range names)
-                        module.firewall (rules must exist before cluster creation)
-            Creates: GKE cluster, system-pool, general-pool
-
-WHY EACH DEPENDENCY IS MANDATORY
-──────────────────────────────────
-
-VPC before everything:
-  Every subnet, firewall rule, Cloud Router, and GKE cluster must reference the
-  VPC by name or self-link. None can be created before the VPC exists.
-
-Subnets before NAT:
-  NAT uses LIST_OF_SUBNETWORKS and passes the subnet self-link. Self-link does
-  not exist until the subnet resource is created.
-
-Bastion before NAT:
-  NAT scope includes the bastion subnet. The bastion module creates this subnet.
-  Its self-link must exist before the NAT resource references it.
-
-Subnets before GKE:
-  GKE cluster needs the node subnet self-link (subnetwork) and must know the
-  secondary range names for pod and service IP allocation. These come from subnet
-  resource outputs.
-
-Firewall before GKE:
-  GKE performs a pre-flight check during cluster creation. If master-to-nodes
-  and nodes-to-master firewall rules do not exist, the cluster enters a degraded
-  state. The firewall module has no output referenced by GKE (tags, not links),
-  so depends_on = [module.firewall] makes this ordering explicit.
-
-
-================================================================================
-12. DEPLOYMENT ORDER
-================================================================================
-
-Terraform builds a dependency graph from resource references and `depends_on`
-declarations, then creates resources in the correct order. Resources with no
-dependencies on each other run in parallel.
-
-EXACT CREATION ORDER (stage, with bastion)
-────────────────────────────────────────────
-
-Phase 1 (parallel — no dependencies):
-  google_compute_network.vpc                    (vpc module)
-  google_service_account.bastion                (bastion module)
-
-Phase 2 (after VPC exists — parallel):
-  google_compute_subnetwork.subnet["ximkart-stage-gke-nodes"]
-  google_compute_subnetwork.subnet["ximkart-stage-reserved"]
-  google_compute_subnetwork.bastion
-  google_compute_firewall.gke_master_to_nodes
-  google_compute_firewall.gke_nodes_to_nodes
-  google_compute_firewall.gke_pods_to_pods
-  google_compute_firewall.gke_health_checks
-  google_compute_firewall.gke_nodes_to_master
-  google_compute_firewall.gke_nodes_google_apis
-  google_compute_firewall.gke_nodes_internet_egress
-  google_compute_firewall.gke_deny_all_ingress
-  google_compute_firewall.iap_ssh
-  google_compute_firewall.bastion_to_master
-  google_compute_firewall.bastion_google_apis
-  google_compute_firewall.bastion_internet_egress
-
-Phase 3 (after SA and subnets exist — parallel):
-  google_project_iam_member.bastion_container_developer
-  google_project_iam_member.bastion_log_writer
-  google_project_iam_member.bastion_metric_writer
-  google_service_account_iam_member.bastion_sa_user
-
-Phase 4 (after all subnets exist):
-  google_compute_router.router                  (nat module — needs vpc_id)
-
-Phase 5 (after router and subnets and bastion subnet exist):
-  google_compute_router_nat.nat
-
-Phase 6 (after bastion SA, IAM, firewall, subnet exist):
-  google_compute_instance.bastion
-
-Phase 7 (after IAP firewall + bastion instance exist):
-  google_iap_tunnel_instance_iam_member.ops_iap
-  google_compute_instance_iam_member.ops_os_login
-
-Phase 8 (after gke-nodes subnet and all firewall rules exist):
-  google_container_cluster.cluster              (gke module)
-
-Phase 9 (after cluster exists — parallel):
-  google_container_node_pool.system_pool
-  google_container_node_pool.app_pool
-
-WHY THIS ORDER IS REQUIRED
-────────────────────────────
-Resources must reference their dependencies' attributes (IDs, self-links, names).
-Terraform infers most ordering automatically. The explicit depends_on annotations
-handle the cases where the dependency relationship is not expressed through
-attribute references (e.g., GKE cluster depends on firewall rules that target
-its nodes' tags rather than referencing the cluster).
-
-
-================================================================================
-13. DESTROY ORDER
-================================================================================
-
-Terraform reverses the creation dependency graph for destruction. Resources are
-destroyed in reverse-dependency order.
-
-DESTROY SEQUENCE (stage)
-──────────────────────────
-
-First destroyed (no dependents):
-  google_container_node_pool.system_pool
-  google_container_node_pool.app_pool
-  google_iap_tunnel_instance_iam_member.ops_iap
-  google_compute_instance_iam_member.ops_os_login
-
-Then:
-  google_container_cluster.cluster
-  google_compute_instance.bastion
-
-Then (IAM bindings):
-  google_project_iam_member.bastion_container_developer
-  google_project_iam_member.bastion_log_writer
-  google_project_iam_member.bastion_metric_writer
-  google_service_account_iam_member.bastion_sa_user
-
-Then:
-  google_compute_router_nat.nat
-
-Then:
-  google_compute_router.router
-  All google_compute_firewall resources (all 12)
-  google_service_account.bastion
-
-Then (subnets):
-  google_compute_subnetwork.subnet["ximkart-stage-gke-nodes"]
-  google_compute_subnetwork.subnet["ximkart-stage-reserved"]
-  google_compute_subnetwork.bastion
-
-Last:
-  google_compute_network.vpc
-
-IMPORTANT NOTES FOR DESTROY
-─────────────────────────────
-1. Production cluster has deletion_protection = true. Must first set to false,
-   run terraform apply, THEN run terraform destroy.
-
-2. GKE cluster destroy takes ~5-10 minutes. Node pools are deleted first,
-   then the cluster control plane is deprovisioned.
-
-3. GCS backend state bucket is NOT managed by Terraform — it persists after
-   destroy and must be manually deleted if desired.
-
-4. The node service account (ximkart-stage-gke-nodes SA) is NOT managed by
-   this Terraform code — it is not destroyed and must be manually deleted.
-
-
-================================================================================
-14. OUTPUTS
-================================================================================
-
-All outputs are in terraform/environments/stage/outputs.tf
-
-| Output Name              | Sensitive | Value                                           | Where Used                          |
-|--------------------------|-----------|--------------------------------------------------|-------------------------------------|
-| vpc_name                 | No        | "ximkart-stage-vpc"                             | Reference, not passed anywhere      |
-| vpc_id                   | No        | VPC self-link (projects/.../networks/...)       | Module inputs (informational)       |
-| gke_node_subnet_id       | No        | Subnet self-link for GKE node subnet            | Reference for kubectl/networking    |
-| subnet_cidrs             | No        | Map: {name → CIDR} for all subnets              | Network planning reference          |
-| cloud_router_name        | No        | "ximkart-stage-router"                          | Reference                           |
-| cloud_nat_name           | No        | "ximkart-stage-nat"                             | Reference                           |
-| gke_cluster_name         | No        | "ximkart-stage-gke"                             | Used in gcloud get-credentials      |
-| gke_cluster_location     | No        | "asia-south1"                                   | Used in gcloud get-credentials      |
-| gke_cluster_endpoint     | YES       | IP address of GKE API server                    | kubeconfig, debugging               |
-| gke_cluster_ca_certificate| YES      | Base64-encoded cluster CA certificate            | kubeconfig construction             |
-| gke_system_pool_name     | No        | "system-pool"                                   | Reference                           |
-| gke_app_pool_name        | No        | "general-pool"                                  | Reference                           |
-| workload_identity_pool   | No        | "chaiyn-sit.svc.id.goog"                   | IAM bindings for Workload Identity  |
-| kubectl_config_command   | No        | Full gcloud get-credentials command             | Paste into terminal to configure kubectl |
-| bastion_name             | No        | "ximkart-stage-bastion"                         | Reference                           |
-| bastion_internal_ip      | No        | 10.200.50.x (bastion's VPC IP)                  | Network verification                |
-| bastion_subnet_cidr      | No        | "10.200.50.0/28"                                | Verify master_authorized_networks   |
-| bastion_sa_email         | No        | ximkart-stage-bastion-sa@...                    | IAM bindings, debugging             |
-| ssh_command              | No        | Full gcloud compute ssh --tunnel-through-iap    | Paste to SSH into bastion           |
-| startup_log_command      | No        | SSH command to tail startup log                 | Verify bastion is ready             |
-| kubectl_verify_command   | No        | SSH command to run kubectl get nodes            | Verify bastion→cluster connectivity |
-
-Sensitive outputs are hidden from `terraform output` by default.
-To retrieve: terraform output -raw gke_cluster_endpoint
-             terraform output -raw gke_cluster_ca_certificate
-
-
-================================================================================
-15. COMMANDS
-================================================================================
-
-AUTHENTICATION (run once per session on your laptop)
-──────────────────────────────────────────────────────
-
-  # Interactive login for gcloud commands
-  gcloud auth login
-
-  # Application Default Credentials — required by Terraform
-  gcloud auth application-default login
-
-  # Verify active identity
-  gcloud auth list
-
-  # Set default project (avoids --project flag on every command)
-  gcloud config set project chaiyn-sit
-
-TERRAFORM — STAGE ENVIRONMENT
-──────────────────────────────
-
+PRE-DEPLOYMENT CHECKLIST (one-time, manual steps for new project)
+-----------------------------------------------------------------
+
+Step 1 — Enable required GCP APIs (in both projects)
+  gcloud services enable \
+    compute.googleapis.com container.googleapis.com \
+    cloudresourcemanager.googleapis.com iam.googleapis.com \
+    iamcredentials.googleapis.com sts.googleapis.com \
+    logging.googleapis.com monitoring.googleapis.com \
+    artifactregistry.googleapis.com iap.googleapis.com \
+    --project=chaiyn-sit
+
+  # Repeat with --project=chaiyn-production for prod
+
+Step 2 — Create GCS state bucket (in chaiyn-sit, accessible from both envs)
+  gsutil mb -p chaiyn-sit -l asia-south1 gs://chaiyn-tf-state
+  gsutil versioning set on gs://chaiyn-tf-state
+  gsutil uniformbucketlevelaccess set on gs://chaiyn-tf-state
+
+Step 3 — Create CI/CD service account
+  gcloud iam service-accounts create terraform-github \
+    --project=chaiyn-sit \
+    --display-name="Terraform CI/CD SA"
+
+  CICD_SA="terraform-github@chaiyn-sit.iam.gserviceaccount.com"
+  for ROLE in roles/compute.networkAdmin roles/compute.securityAdmin \
+    roles/container.admin roles/iam.serviceAccountAdmin \
+    roles/iam.serviceAccountUser roles/logging.admin \
+    roles/monitoring.admin roles/resourcemanager.projectIamAdmin \
+    roles/storage.admin; do
+    gcloud projects add-iam-policy-binding chaiyn-sit \
+      --member="serviceAccount:${CICD_SA}" --role="${ROLE}"
+  done
+
+Step 4 — Create GKE node service accounts
+  # Stage
+  gcloud iam service-accounts create chaiyn-stage-gke-nodes \
+    --project=chaiyn-sit --display-name="GKE Node SA - Stage"
+  NODE_SA="chaiyn-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
+  for ROLE in roles/logging.logWriter roles/monitoring.metricWriter \
+              roles/monitoring.viewer roles/artifactregistry.reader; do
+    gcloud projects add-iam-policy-binding chaiyn-sit \
+      --member="serviceAccount:${NODE_SA}" --role="${ROLE}"
+  done
+
+  # Prod
+  gcloud iam service-accounts create chaiyn-prod-gke-nodes \
+    --project=chaiyn-production --display-name="GKE Node SA - Prod"
+  PROD_NODE_SA="chaiyn-prod-gke-nodes@chaiyn-production.iam.gserviceaccount.com"
+  for ROLE in roles/logging.logWriter roles/monitoring.metricWriter \
+              roles/monitoring.viewer roles/artifactregistry.reader; do
+    gcloud projects add-iam-policy-binding chaiyn-production \
+      --member="serviceAccount:${PROD_NODE_SA}" --role="${ROLE}"
+  done
+
+Step 5 — Configure Workload Identity Federation
+  gcloud iam workload-identity-pools create "github-pool" \
+    --project=chaiyn-sit --location="global" \
+    --display-name="GitHub Actions Pool"
+
+  gcloud iam workload-identity-pools providers create-oidc "github-provider" \
+    --project=chaiyn-sit --location="global" \
+    --workload-identity-pool="github-pool" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+    --attribute-condition="assertion.repository=='YOUR-ORG/YOUR-REPO'"
+
+  PROJECT_NUMBER="336480893213"
+  gcloud iam service-accounts add-iam-policy-binding \
+    terraform-github@chaiyn-sit.iam.gserviceaccount.com \
+    --project=chaiyn-sit --role="roles/iam.workloadIdentityUser" \
+    --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-pool/attribute.repository/YOUR-ORG/YOUR-REPO"
+
+Step 6 — Set GitHub repository variables
+  Navigate to: GitHub repo → Settings → Variables → Actions
+
+  Variable Name     Value
+  GCP_PROJECT_ID    chaiyn-sit
+  WIF_PROVIDER      projects/336480893213/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+  SERVICE_ACCOUNT   terraform-github@chaiyn-sit.iam.gserviceaccount.com
+  TF_STATE_BUCKET   chaiyn-tf-state
+  PROJECT_ID        chaiyn-sit
+  OPS_USER_IDENTITY user:your-engineer@domain.com
+
+TERRAFORM COMMANDS — STAGE
+--------------------------
   cd terraform/environments/stage
 
-  # Initialize (first time or after provider changes)
-  # Replace YOUR-STATE-BUCKET with the GCS bucket name created in Section 16 Step 2
-  # [⚙ TO CONFIGURE: bucket name must be set before running this]
+  # First time (or after provider changes)
   terraform init \
-    -backend-config="bucket=YOUR-STATE-BUCKET" \
-    -backend-config="prefix=stage/gke"
+    -backend-config="bucket=chaiyn-tf-state" \
+    -backend-config="prefix=stage"
 
-  # Preview changes
+  # Preview
   terraform plan
 
-  # Apply changes
+  # Apply
   terraform apply
 
-  # View all outputs
+  # View outputs
   terraform output
-
-  # View single output (sensitive outputs require -raw)
   terraform output ssh_command
+  terraform output kubectl_config_command
   terraform output -raw gke_cluster_endpoint
 
-  # Destroy all resources (DANGEROUS — stage only, prod has deletion_protection)
-  # First set deletion_protection = false in terraform.tfvars if cluster exists
+  # Destroy (stage only — prod has deletion_protection=true)
+  # First ensure deletion_protection=false is set in tfvars, then:
   terraform destroy
 
+TERRAFORM COMMANDS — PROD
+--------------------------
+  cd terraform/environments/prod
+
+  terraform init \
+    -backend-config="bucket=chaiyn-tf-state" \
+    -backend-config="prefix=prod"
+
+  terraform plan
+  terraform apply
+
+  # To destroy prod cluster, first:
+  # 1. Set deletion_protection=false in terraform.tfvars
+  # 2. terraform apply   (updates cluster setting)
+  # 3. terraform destroy
+
 BASTION ACCESS
-───────────────
-
-  # Get the exact SSH command from Terraform output
-  terraform output ssh_command
-
+--------------
   # SSH into bastion via IAP (no public IP needed)
-  gcloud compute ssh ximkart-stage-bastion \
+  gcloud compute ssh chaiyn-stage-bastion \
     --zone=asia-south1-a \
     --project=chaiyn-sit \
     --tunnel-through-iap
 
-  # Run a single command on bastion without interactive session
-  gcloud compute ssh ximkart-stage-bastion \
-    --zone=asia-south1-a \
-    --project=chaiyn-sit \
-    --tunnel-through-iap \
-    --command='kubectl get nodes'
-
-  # Verify startup script completed (check installed tools)
-  gcloud compute ssh ximkart-stage-bastion \
-    --zone=asia-south1-a \
-    --project=chaiyn-sit \
-    --tunnel-through-iap \
+  # Verify startup script completed
+  gcloud compute ssh chaiyn-stage-bastion \
+    --zone=asia-south1-a --project=chaiyn-sit --tunnel-through-iap \
     --command='sudo tail -50 /var/log/bastion-startup.log'
 
-  # Forward a local port to a pod (kubectl port-forward from bastion)
-  # First SSH in, then:
-  kubectl port-forward pod/my-pod 8080:8080
+  # Verify cluster connectivity from bastion
+  gcloud compute ssh chaiyn-stage-bastion \
+    --zone=asia-south1-a --project=chaiyn-sit --tunnel-through-iap \
+    --command='kubectl get nodes'
 
-GKE CREDENTIALS
-────────────────
+KUBECTL COMMANDS (run inside bastion)
+--------------------------------------
+  # Configure kubectl (already done by startup script on first boot)
+  gcloud container clusters get-credentials chaiyn-stage-gke \
+    --region asia-south1 --project chaiyn-sit
 
-  # Configure kubectl (run this inside the bastion — already done by startup script)
-  gcloud container clusters get-credentials ximkart-stage-gke \
-    --region asia-south1 \
-    --project chaiyn-sit
-
-  # List available clusters
-  gcloud container clusters list --project chaiyn-sit
-
-  # Describe the cluster
-  gcloud container clusters describe ximkart-stage-gke \
-    --region asia-south1 \
-    --project chaiyn-sit
-
-kubectl COMMANDS (run inside bastion after SSH)
-────────────────────────────────────────────────
-
-  # Verify cluster connectivity and node health
+  # Verify nodes
   kubectl get nodes
-  kubectl get nodes -o wide    # shows IPs, zone, OS
+  kubectl get nodes -o wide
 
-  # Check all pods across all namespaces
+  # Check all pods
   kubectl get pods -A
 
-  # Check system pods (should all be Running/Completed)
-  kubectl get pods -n kube-system
-
-  # Describe a specific node
-  kubectl describe node <node-name>
-
-  # Verify system pool taint
+  # Check system pool taint
   kubectl describe nodes -l node-pool=system | grep Taints
-  # Expected: Taints: node-role/system=true:NoSchedule
+  # Expected: node-role/system=true:NoSchedule
 
-  # Check cluster-wide resource usage
+  # Check resource usage
   kubectl top nodes
   kubectl top pods -A
 
-  # Check events (useful for debugging scheduling issues)
-  kubectl get events -A --sort-by='.lastTimestamp'
-
-  # View namespace list
-  kubectl get namespaces
-
-  # View workload identity pool
-  kubectl get configmap -n kube-system | grep identity
-
-GCP MONITORING COMMANDS
-────────────────────────
-
-  # Check Cloud NAT logs for errors
-  gcloud logging read \
-    'resource.type="nat_gateway" severity>=ERROR' \
-    --project=chaiyn-sit \
-    --limit=20
-
-  # Check bastion startup log via Cloud Logging
-  gcloud logging read \
-    'resource.type="gce_instance" resource.labels.instance_id="ximkart-stage-bastion"' \
-    --project=chaiyn-sit \
-    --limit=50
-
-  # List all IAP-accessible VMs
-  gcloud compute instances list \
-    --filter="metadata.items.key=enable-oslogin" \
-    --project=chaiyn-sit
-
-  # List all GKE node pools
-  gcloud container node-pools list \
-    --cluster=ximkart-stage-gke \
-    --region=asia-south1 \
-    --project=chaiyn-sit
-
-  # Manually resize a node pool (overrides autoscaler temporarily)
-  gcloud container clusters resize ximkart-stage-gke \
-    --node-pool=general-pool \
-    --num-nodes=3 \
-    --region=asia-south1 \
-    --project=chaiyn-sit
-
-ENABLING REQUIRED GCP APIS
-───────────────────────────
-NOTE: Part of initial project setup. Full detail in Section 16, Step 1.
-
-  gcloud services enable \
-    compute.googleapis.com \
-    container.googleapis.com \
-    cloudresourcemanager.googleapis.com \
-    iam.googleapis.com \
-    iamcredentials.googleapis.com \
-    sts.googleapis.com \
-    logging.googleapis.com \
-    monitoring.googleapis.com \
-    artifactregistry.googleapis.com \
-    iap.googleapis.com \
-    --project=chaiyn-sit
-
-CREATING GCS STATE BUCKET
-───────────────────────────
-NOTE: Part of initial project setup. Full detail in Section 16, Step 2.
-[⚙ Replace YOUR-STATE-BUCKET-NAME with your chosen globally-unique bucket name]
-
-  gsutil mb -p chaiyn-sit -l asia-south1 gs://YOUR-STATE-BUCKET-NAME
-  gsutil versioning set on gs://YOUR-STATE-BUCKET-NAME
-  gsutil uniformbucketlevelaccess set on gs://YOUR-STATE-BUCKET-NAME
-
-CREATING NODE SERVICE ACCOUNTS
-────────────────────────────────
-NOTE: Part of initial project setup. Full detail in Section 16, Step 5.
-
-  # Stage
-  gcloud iam service-accounts create ximkart-stage-gke-nodes \
-    --project=chaiyn-sit \
-    --display-name="GKE Node SA — Stage"
-
-  SA="ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
-  for ROLE in roles/logging.logWriter roles/monitoring.metricWriter \
-              roles/monitoring.viewer roles/artifactregistry.reader; do
-    gcloud projects add-iam-policy-binding chaiyn-sit \
-      --member="serviceAccount:${SA}" \
-      --role=$ROLE
-  done
-
-  # Production
-  gcloud iam service-accounts create ximkart-prod-gke-nodes \
-    --project=chaiyn-sit \
-    --display-name="GKE Node SA — Production"
-
-  PROD_SA="ximkart-prod-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
-  for ROLE in roles/logging.logWriter roles/monitoring.metricWriter \
-              roles/monitoring.viewer roles/artifactregistry.reader; do
-    gcloud projects add-iam-policy-binding chaiyn-sit \
-      --member="serviceAccount:${PROD_SA}" \
-      --role=$ROLE
-  done
+VALIDATION STEPS AFTER FIRST APPLY
+-------------------------------------
+  1. terraform output — verify all 27+ outputs are populated
+  2. Check bastion startup log — confirm gcloud/kubectl/terraform installed
+  3. kubectl get nodes — verify nodes in Ready state
+  4. kubectl get pods -A — verify all kube-system pods Running/Completed
+  5. kubectl describe nodes -l node-pool=system — verify NoSchedule taint
+  6. Check Cloud NAT logs in GCP Console — no ERRORS (if fresh cluster)
+  7. gcloud container clusters describe chaiyn-stage-gke --region asia-south1
+     → verify masterAuthorizedNetworksConfig shows 10.200.0.0/16 and 10.200.50.0/28
 
 
 ================================================================================
-16. PRE-DEPLOYMENT CHECKLIST
+SECTION 10 — TROUBLESHOOTING
 ================================================================================
 
-OVERVIEW
-─────────
-The chaiyn-sit GCP project is fresh. Nothing has been deployed. All steps below
-must be completed by a GCP Owner before running GitHub Actions or terraform apply
-for the first time. These steps are one-time manual operations — after they are
-done, all future deployments run automatically through GitHub Actions.
-
-Prerequisites:
-  - Owner or Editor access to the chaiyn-sit GCP project
-  - gcloud CLI installed and authenticated: gcloud auth login
-  - gcloud config set project chaiyn-sit
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 1 — ENABLE REQUIRED GCP APIS
-────────────────────────────────────────────────────────────────────────────────
-These APIs must be enabled before any Terraform resource can be created.
-GCP APIs are disabled by default in new projects.
-
-  gcloud services enable \
-    compute.googleapis.com \
-    container.googleapis.com \
-    cloudresourcemanager.googleapis.com \
-    iam.googleapis.com \
-    iamcredentials.googleapis.com \
-    sts.googleapis.com \
-    logging.googleapis.com \
-    monitoring.googleapis.com \
-    artifactregistry.googleapis.com \
-    iap.googleapis.com \
-    --project=chaiyn-sit
-
-Expected output: "Operation ... finished successfully."
-Verification: gcloud services list --project=chaiyn-sit --enabled
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 2 — CREATE THE TERRAFORM STATE BUCKET
-────────────────────────────────────────────────────────────────────────────────
-Terraform uses a GCS bucket to store remote state with native state locking.
-This bucket must exist before terraform init can run.
-
-Choose a globally unique bucket name (GCS bucket names are globally unique across
-all GCP projects). Recommendation: terraform-state-chaiyn-sit
-
-  # Create the bucket in the same region as the infrastructure
-  gsutil mb -p chaiyn-sit -l asia-south1 gs://YOUR-STATE-BUCKET-NAME
-
-  # Enable versioning — allows state file recovery if corrupted
-  gsutil versioning set on gs://YOUR-STATE-BUCKET-NAME
-
-  # Prevent public access (already default for new buckets, belt-and-suspenders)
-  gsutil uniformbucketlevelaccess set on gs://YOUR-STATE-BUCKET-NAME
-
-Note: Replace YOUR-STATE-BUCKET-NAME with your chosen name. This name must be
-provided as a GitHub Secret (TF_STATE_BUCKET) — see Step 7.
-
-[⚙ TO CONFIGURE: Choose the bucket name and record it for Step 7]
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 3 — CREATE THE GITHUB CI/CD SERVICE ACCOUNT
-────────────────────────────────────────────────────────────────────────────────
-This SA is impersonated by GitHub Actions to run Terraform. It must exist before
-the first GitHub Actions workflow run. It is never attached to any VM.
-
-  gcloud iam service-accounts create terraform-github \
-    --project=chaiyn-sit \
-    --display-name="Terraform GitHub CI/CD SA" \
-    --description="Impersonated by GitHub Actions via WIF to run terraform plan/apply"
-
-Verification:
-  gcloud iam service-accounts describe \
-    terraform-github@chaiyn-sit.iam.gserviceaccount.com \
-    --project=chaiyn-sit
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 4 — GRANT IAM ROLES TO THE GITHUB CI/CD SERVICE ACCOUNT
-────────────────────────────────────────────────────────────────────────────────
-These roles allow Terraform to create and manage all infrastructure resources.
-
-  CICD_SA="terraform-github@chaiyn-sit.iam.gserviceaccount.com"
-
-  for ROLE in \
-    roles/compute.networkAdmin \
-    roles/compute.securityAdmin \
-    roles/container.admin \
-    roles/iam.serviceAccountAdmin \
-    roles/iam.serviceAccountUser \
-    roles/logging.admin \
-    roles/monitoring.admin \
-    roles/resourcemanager.projectIamAdmin \
-    roles/storage.admin; do
-    gcloud projects add-iam-policy-binding chaiyn-sit \
-      --member="serviceAccount:${CICD_SA}" \
-      --role="${ROLE}"
-  done
-
-Note on storage.admin: If you want least-privilege, replace the project-wide
-roles/storage.admin with a bucket-level binding after the bucket is created:
-  gsutil iam ch serviceAccount:${CICD_SA}:objectAdmin gs://YOUR-STATE-BUCKET-NAME
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 5 — CREATE THE GKE NODE SERVICE ACCOUNT
-────────────────────────────────────────────────────────────────────────────────
-This SA is attached to GKE worker node VMs. Terraform references it by email in
-terraform.tfvars. It must exist before node pools are created.
-
-  # Stage
-  gcloud iam service-accounts create ximkart-stage-gke-nodes \
-    --project=chaiyn-sit \
-    --display-name="GKE Node SA — Stage" \
-    --description="Identity for stage GKE worker nodes. Logging, monitoring, registry access."
-
-  NODE_SA="ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
-  for ROLE in \
-    roles/logging.logWriter \
-    roles/monitoring.metricWriter \
-    roles/monitoring.viewer \
-    roles/artifactregistry.reader; do
-    gcloud projects add-iam-policy-binding chaiyn-sit \
-      --member="serviceAccount:${NODE_SA}" \
-      --role="${ROLE}"
-  done
-
-  # Production (create now so prod can be deployed when ready)
-  gcloud iam service-accounts create ximkart-prod-gke-nodes \
-    --project=chaiyn-sit \
-    --display-name="GKE Node SA — Production" \
-    --description="Identity for production GKE worker nodes."
-
-  PROD_NODE_SA="ximkart-prod-gke-nodes@chaiyn-sit.iam.gserviceaccount.com"
-  for ROLE in \
-    roles/logging.logWriter \
-    roles/monitoring.metricWriter \
-    roles/monitoring.viewer \
-    roles/artifactregistry.reader; do
-    gcloud projects add-iam-policy-binding chaiyn-sit \
-      --member="serviceAccount:${PROD_NODE_SA}" \
-      --role="${ROLE}"
-  done
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 6 — CONFIGURE WORKLOAD IDENTITY FEDERATION
-────────────────────────────────────────────────────────────────────────────────
-Workload Identity Federation (WIF) allows GitHub Actions to authenticate to GCP
-without storing any service account key files. It works by validating GitHub's
-OIDC token and exchanging it for a short-lived GCP credential.
-
-[⚙ TO CONFIGURE DURING INITIAL PROJECT SETUP]
-
-This step requires knowing your GitHub organization/repository name.
-
-  # 1. Create the WIF pool
-  gcloud iam workload-identity-pools create "github-actions-pool" \
-    --project=chaiyn-sit \
-    --location="global" \
-    --display-name="GitHub Actions Pool"
-
-  # 2. Create the OIDC provider inside the pool
-  #    Replace YOUR-GITHUB-ORG with the GitHub organization or username
-  gcloud iam workload-identity-pools providers create-oidc "github-provider" \
-    --project=chaiyn-sit \
-    --location="global" \
-    --workload-identity-pool="github-actions-pool" \
-    --display-name="GitHub OIDC Provider" \
-    --issuer-uri="https://token.actions.githubusercontent.com" \
-    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
-    --attribute-condition="assertion.repository=='YOUR-GITHUB-ORG/YOUR-REPO-NAME'"
-
-  # 3. Allow the WIF provider to impersonate the CI/CD SA
-  #    Replace YOUR-GITHUB-ORG and YOUR-REPO-NAME appropriately
-  PROJECT_NUMBER="336480893213"
-  gcloud iam service-accounts add-iam-policy-binding \
-    terraform-github@chaiyn-sit.iam.gserviceaccount.com \
-    --project=chaiyn-sit \
-    --role="roles/iam.workloadIdentityUser" \
-    --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-actions-pool/attribute.repository/YOUR-GITHUB-ORG/YOUR-REPO-NAME"
-
-  # 4. Record the WIF provider full resource name (needed for GitHub Secret)
-  gcloud iam workload-identity-pools providers describe github-provider \
-    --project=chaiyn-sit \
-    --location=global \
-    --workload-identity-pool=github-actions-pool \
-    --format='value(name)'
-  # Output format: projects/336480893213/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
-
-[⚙ TO CONFIGURE: Replace YOUR-GITHUB-ORG/YOUR-REPO-NAME before running these commands]
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 7 — CONFIGURE GITHUB REPOSITORY SECRETS
-────────────────────────────────────────────────────────────────────────────────
-The GitHub Actions workflow reads these secrets. All must be set before any
-workflow run will succeed.
-
-Navigate to: GitHub repository → Settings → Secrets and variables → Actions
-
-[⚙ ALL VALUES BELOW REQUIRE CUSTOMER CONFIGURATION]
-
-SECRET NAME              | VALUE
-─────────────────────────────────────────────────────────────────────────────
-GCP_WIF_PROVIDER         | Full WIF provider resource name from Step 6:
-                         | projects/336480893213/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
-─────────────────────────────────────────────────────────────────────────────
-GCP_SA_EMAIL             | terraform-github@chaiyn-sit.iam.gserviceaccount.com
-─────────────────────────────────────────────────────────────────────────────
-TF_STATE_BUCKET          | Your GCS bucket name from Step 2
-                         | Example: terraform-state-chaiyn-sit
-─────────────────────────────────────────────────────────────────────────────
-TF_PROJECT_ID            | chaiyn-sit
-─────────────────────────────────────────────────────────────────────────────
-TF_NODE_SERVICE_ACCOUNT  | ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-                         | (stage environment secret — or prod SA for production)
-─────────────────────────────────────────────────────────────────────────────
-
-Note: The GitHub Actions workflow uses two "environments" (stage and production)
-with separate secret sets. TF_NODE_SERVICE_ACCOUNT should be set per-environment:
-  - GitHub Environment "stage":      ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-  - GitHub Environment "production": ximkart-prod-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-
-────────────────────────────────────────────────────────────────────────────────
-STEP 8 — VERIFY PREREQUISITES THEN RUN FIRST DEPLOYMENT
-────────────────────────────────────────────────────────────────────────────────
-Before triggering the first deployment, verify:
-
-  # All required APIs are enabled
-  gcloud services list --project=chaiyn-sit --enabled | grep -E "compute|container|iam|logging"
-
-  # State bucket exists
-  gsutil ls gs://YOUR-STATE-BUCKET-NAME
-
-  # Both service accounts exist
-  gcloud iam service-accounts list --project=chaiyn-sit
-
-  # terraform-github has the required roles
-  gcloud projects get-iam-policy chaiyn-sit \
-    --flatten="bindings[].members" \
-    --filter="bindings.members:terraform-github@chaiyn-sit.iam.gserviceaccount.com" \
-    --format="table(bindings.role)"
-
-To trigger the first deployment:
-  1. Create a branch, make any trivial change (e.g., add a comment to main.tf)
-  2. Open a PR → GitHub Actions runs plan-stage → verify plan shows 29 resources
-  3. Merge the PR → apply-stage runs automatically
-  4. Approve the production gate → apply-prod runs
-
-CHECKLIST SUMMARY
-──────────────────
-  [ ] Step 1: Required GCP APIs enabled
-  [ ] Step 2: GCS state bucket created with versioning
-  [ ] Step 3: terraform-github SA created
-  [ ] Step 4: IAM roles granted to terraform-github SA
-  [ ] Step 5: GKE node SAs created (stage + prod) with roles
-  [ ] Step 6: Workload Identity Federation configured
-  [ ] Step 7: GitHub repository secrets configured (5 secrets)
-  [ ] Step 8: Verification commands pass, first deployment triggered
-
-================================================================================
-17. TROUBLESHOOTING
-================================================================================
-
-PROBLEM 1: HOME/KUBECONFIG error during startup script
-────────────────────────────────────────────────────────
-Symptom:
-  get-credentials command in startup script writes to /root/.kube/config but
-  OS Login users (non-root) don't have a kubeconfig. Error on first login:
-  "KUBECONFIG or ~/.kube/config not found"
-
-Root cause:
-  The startup script runs as root. gcloud writes kubeconfig to /root/.kube/config.
-  OS Login users get a different home directory (/home/<username>). When they
-  SSH in, ~/.kube/config does not exist.
-
-Solution (implemented in bastion/main.tf):
-  The startup script copies /root/.kube/config to /etc/skel/.kube/config.
-  /etc/skel is the template directory for new user home directories. When OS
-  Login creates a new Linux user, it copies /etc/skel contents to their home.
-  Every OS Login user automatically inherits the kubeconfig on first login.
-
-  mkdir -p /etc/skel/.kube
-  cp -f /root/.kube/config /etc/skel/.kube/config
-  chmod 600 /etc/skel/.kube/config
-
-PROBLEM 2: kubectl timeout / "connection refused" from bastion
-───────────────────────────────────────────────────────────────
-Symptom:
-  `kubectl get nodes` times out or returns "dial tcp: i/o timeout"
-
-Root cause (check in order):
-  A. Startup script not yet complete. kubectl not installed yet.
-  B. Firewall rule bastion-to-gke-master not created (egress TCP 443 blocked).
-  C. master_authorized_networks does not include bastion subnet CIDR.
-  D. USE_GKE_GCLOUD_AUTH_PLUGIN=True not set.
-
-Diagnosis:
-  # Check startup log
-  sudo tail -50 /var/log/bastion-startup.log
-
-  # Verify kubectl is installed
-  which kubectl && kubectl version --client
-
-  # Test TCP connectivity to API server
-  # (Get the endpoint from: terraform output -raw gke_cluster_endpoint)
-  curl -k -v https://<GKE-ENDPOINT>:443 2>&1 | head -20
-
-  # Verify master_authorized_networks
-  gcloud container clusters describe ximkart-stage-gke \
-    --region=asia-south1 --project=chaiyn-sit \
-    --format='value(masterAuthorizedNetworksConfig)'
-
-  # Verify env variable
-  echo $USE_GKE_GCLOUD_AUTH_PLUGIN  # Should print "True"
-
-Fix:
-  If startup incomplete: wait 3-5 minutes, check log.
-  If firewall missing: run terraform apply to create missing rule.
-  If MAN wrong: update master_authorized_networks in tfvars, terraform apply.
-  If env var missing: run `source /etc/bash.bashrc` or log out and back in.
-
-PROBLEM 3: IAP SSH connection timeout
-────────────────────────────────────────
-Symptom:
-  gcloud compute ssh --tunnel-through-iap returns "Connection timed out"
-  even though IAP authentication succeeded.
-
-Root cause:
-  The IAP firewall rule (allow TCP 22 from 35.235.240.0/20) is missing.
-  IAP opens the tunnel and sends TCP to the VM, but the GCP firewall drops it.
-
-Diagnosis:
-  # List firewall rules on the VPC
-  gcloud compute firewall-rules list \
-    --filter="network=ximkart-stage-vpc" \
-    --project=chaiyn-sit
-
-  # Look for: ximkart-stage-bastion-allow-iap-ssh
-  # If missing: terraform apply will recreate it
-
-Fix:
-  cd terraform/environments/stage && terraform apply
-
-PROBLEM 4: IAP SSH returns HTTP 403
-─────────────────────────────────────
-Symptom:
-  gcloud compute ssh --tunnel-through-iap returns HTTP 403 or
-  "caller does not have permission 'iap.tunnelInstances.accessViaIAP'"
-
-Root cause:
-  The ops user does not have roles/iap.tunnelResourceAccessor on the VM instance.
-  Either the binding was not created or the wrong identity was specified in
-  ops_user_identity.
-
-Diagnosis:
-  # Check current active gcloud identity (compare with ops_user_identity)
-  gcloud auth list
-
-  # Check IAP binding on the instance
-  gcloud compute instances get-iam-policy ximkart-stage-bastion \
-    --zone=asia-south1-a \
-    --project=chaiyn-sit
-
-Fix:
-  Ensure ops_user_identity in terraform.tfvars matches exactly what
-  `gcloud auth list` shows (e.g., "user:devashish.prajapat@ankercloud.com").
-  Then terraform apply.
-
-PROBLEM 5: "authenticating" step hangs when SSH-ing to bastion
-────────────────────────────────────────────────────────────────
-Symptom:
-  gcloud compute ssh shows "Updating project SSH metadata" then hangs at
-  "Authenticating" or fails with SA-related error.
-
-Root cause:
-  OS Login with a custom service account requires the connecting user to have
-  roles/iam.serviceAccountUser on that SA. Without this, OS Login cannot
-  establish the session identity.
-
-Diagnosis:
-  # Check SA IAM policy
-  gcloud iam service-accounts get-iam-policy \
-    ximkart-stage-bastion-sa@chaiyn-sit.iam.gserviceaccount.com \
-    --project=chaiyn-sit
-
-  # Look for: roles/iam.serviceAccountUser for your identity
-
-Fix:
-  Ensure google_service_account_iam_member.bastion_sa_user resource exists
-  and ops_user_identity is correct. terraform apply.
-
-PROBLEM 6: Private endpoint timeout (--internal-ip)
-─────────────────────────────────────────────────────
-Symptom:
-  After enabling enable_private_endpoint = true on the cluster, kubectl times
-  out even from the bastion.
-
-Root cause:
-  With private endpoint enabled, gcloud get-credentials defaults to using the
-  public API server URL. From inside the VPC, the private endpoint IP is used.
-  You must pass --internal-ip to get-credentials.
-
-Fix (if private endpoint is ever enabled):
-  gcloud container clusters get-credentials ximkart-stage-gke \
-    --region asia-south1 \
-    --project chaiyn-sit \
-    --internal-ip
-
-  Note: current configuration has enable_private_endpoint = false,
-  so this problem does not occur in the current setup.
-
-PROBLEM 7: Terraform authentication / ADC
-───────────────────────────────────────────
-Symptom:
-  terraform plan fails with "Error: google: could not find default credentials"
-  or "no credentials provided"
-
-Root cause:
-  Application Default Credentials (ADC) not configured on the machine running
-  Terraform. Terraform uses ADC when no explicit credentials are configured.
-
-Fix (local development):
-  gcloud auth application-default login
-  # This writes credentials to ~/.config/gcloud/application_default_credentials.json
-
-Fix (CI/CD):
-  The GitHub Actions workflow uses Workload Identity Federation via
-  google-github-actions/auth@v2. The workflow step runs before terraform init.
-
-PROBLEM 8: Backend authentication (GCS)
-─────────────────────────────────────────
-Symptom:
-  terraform init fails with "storage.buckets.get permission denied" or
-  "Failed to get existing workspaces: querying Cloud Storage failed"
-
-Root cause:
-  The identity running terraform init (ADC or CI/CD SA) does not have
-  roles/storage.admin or roles/storage.objectAdmin on the state bucket.
-
-Fix:
-  Grant the CI/CD SA or your personal identity access to the GCS bucket:
-  gsutil iam ch serviceAccount:terraform-github@chaiyn-sit.iam.gserviceaccount.com:objectAdmin \
-    gs://YOUR-STATE-BUCKET
-
-PROBLEM 9: Startup script did not run / tools not installed
-────────────────────────────────────────────────────────────
-Symptom:
-  SSH into bastion succeeds but gcloud/kubectl/terraform not found.
-
-Diagnosis:
-  # Check if startup script ran at all
-  sudo cat /var/log/bastion-startup.log
-
-  # If file doesn't exist: startup script did not run
-  # Check metadata
-  curl "http://metadata.google.internal/computeMetadata/v1/instance/attributes/startup-script" \
-    -H "Metadata-Flavor: Google"
-
-Root cause:
-  A. startup-script not set in metadata (check bastion VM metadata in console)
-  B. Script ran but apt-get failed (internet egress firewall rule missing)
-  C. Script ran too recently — give it 3-5 minutes and check again
-
-Fix:
-  If internet egress rule missing: terraform apply
-  If script was never set: verify bastion module local.startup_script is rendering
-  To re-run manually:
-    sudo bash /tmp/startup-script.sh  (if file exists)
-    OR re-create the VM via terraform taint + terraform apply
+PROBLEM 1: kubectl timeout / "connection refused" from bastion
+  Root cause (check in order):
+    A. Startup script not yet complete — wait 3-5 min, check /var/log/bastion-startup.log
+    B. Firewall rule bastion-to-gke-master missing — run terraform apply
+    C. master_authorized_networks doesn't include bastion subnet — update tfvars, apply
+    D. USE_GKE_GCLOUD_AUTH_PLUGIN=True not set — run: source /etc/bash.bashrc
+  Check: curl -k https://<GKE-ENDPOINT>:443 (get endpoint from terraform output -raw gke_cluster_endpoint)
+
+PROBLEM 2: IAP SSH "Connection timed out"
+  Root cause: Firewall rule chaiyn-stage-bastion-allow-iap-ssh missing
+  Fix: terraform apply (recreates the rule)
+
+PROBLEM 3: IAP SSH returns HTTP 403
+  Root cause: ops_user_identity missing iap.tunnelResourceAccessor on VM instance
+  Check: gcloud compute instances get-iam-policy chaiyn-stage-bastion --zone=asia-south1-a
+  Fix: Verify ops_user_identity in tfvars matches your `gcloud auth list` identity. Apply.
+
+PROBLEM 4: SSH hangs at "Authenticating"
+  Root cause: ops_user is missing iam.serviceAccountUser on the bastion SA
+  Check: gcloud iam service-accounts get-iam-policy chaiyn-stage-bastion-sa@chaiyn-sit.iam.gserviceaccount.com
+  Fix: terraform apply
+
+PROBLEM 5: "google: could not find default credentials"
+  Root cause: ADC not configured on the machine running Terraform
+  Fix: gcloud auth application-default login
+
+PROBLEM 6: "storage.buckets.get permission denied" during terraform init
+  Root cause: Identity lacks access to GCS state bucket
+  Fix: gsutil iam ch serviceAccount:terraform-github@chaiyn-sit.iam.gserviceaccount.com:objectAdmin gs://chaiyn-tf-state
+
+PROBLEM 7: Startup script didn't run / tools not installed
+  Check: sudo cat /var/log/bastion-startup.log
+  If log doesn't exist: check VM metadata has startup-script set
+  If script failed: usually internet egress firewall rule missing — terraform apply
 
 
 ================================================================================
-18. SECURITY DESIGN
+SECTION 11 — GITHUB READINESS CHECKLIST
 ================================================================================
 
-PRIVATE CLUSTER
-────────────────
-enable_private_nodes = true removes all public IPs from GKE worker nodes.
-No node VM has a public IP. An attacker cannot reach nodes from the internet
-even if they know the internal IP addresses (non-routable outside the VPC).
+STATUS BEFORE PUSH
+-------------------
 
-NO PUBLIC NODES
-────────────────
-Zero GKE nodes have public IP addresses. All outbound internet traffic from
-nodes is handled by Cloud NAT (NAT translates private→ephemeral public). Cloud
-NAT is outbound-only — it cannot be used to initiate inbound connections.
+MUST DELETE before committing:
+  [ ] terraform.tfstate (root)              — CRITICAL: contains TLS certs + cluster endpoint
+  [ ] terraform/environments/stage/tfplan  — Binary plan file, 25KB
+  [ ] terraform/environments/stage/bastion.tfplan  — Binary plan file, 70KB
+  [ ] gcm-diagnose.log (root)              — Machine-specific diagnostic log
 
-NO PUBLIC BASTION
-──────────────────
-The bastion VM has no access_config block (no public IP). SSH access is only
-possible through GCP IAP TCP Tunneling. The IAP firewall rule allows only
-35.235.240.0/20 (Google's IAP proxy range) on TCP 22. Even inside the VPC,
-direct SSH to the bastion is not possible — all SSH must go through IAP.
+MUST NOT commit (already in .gitignore — verify not staged):
+  [ ] terraform/environments/stage/terraform.tfvars  — contains real project_id, SA emails
+  [ ] terraform/environments/prod/terraform.tfvars   — contains real project_id, SA emails
 
-IAP
-────
-Identity-Aware Proxy enforces authentication before any TCP connection reaches
-the VM. Every SSH session is:
-  1. Authenticated (GCP identity must have iap.tunnelResourceAccessor on the VM)
-  2. Logged (Cloud Audit Log: who, when, from which client, to which VM)
-  3. Not re-authorizable (no persistent SSH keys on the VM)
+FIXED (completed during this audit):
+  [x] prod/main.tf description strings updated to chaiyn-*
+  [x] prod/variables.tf defaults updated to chaiyn-* names
+  [x] prod/terraform.tfvars.example updated to chaiyn-* names
+  [x] stage/main.tf comment updated to 10.200.50.0/28
+  [x] stage/variables.tf default for bastion_subnet_cidr updated to 10.200.50.0/28
+  [x] stage/terraform.tfvars.example updated to 10.200.50.0/28
+  [x] stage/outputs.tf description updated to 10.200.50.0/28
+  [x] README.md updated: all ximkart-* resource names replaced with chaiyn-*
 
-FIREWALL ISOLATION
-───────────────────
-Bastion and GKE nodes use different network tags (bastion-host vs
-ximkart-stage-gke-node). Firewall rules that allow traffic to nodes do NOT
-apply to the bastion and vice versa. This provides strict rule isolation:
-  - IAP SSH rule targets only bastion
-  - All GKE rules target only nodes
-  - A compromised bastion cannot reach nodes via node-targeted rules
-  - Bastion's only path to the cluster is through the Kubernetes API server
-    (TCP 443) — not through node SSH or node ports
+STILL OPEN (requires further action):
+  [ ] Fix terraform-apply.yml: replace hardcoded WIF provider + SA with vars.*
+  [ ] Fix terraform-apply.yml: replace hardcoded bucket + node_service_account with vars.*
+  [ ] Fix stage.yaml: replace hardcoded ops_user_identity with vars.OPS_USER_IDENTITY
+  [ ] Fix stage.yaml: restore commented-out plan exit-code logic (apply on changes only)
+  [ ] Add missing bastion variable declarations to prod/variables.tf
 
-PRIVATE GOOGLE ACCESS
-──────────────────────
-All three stage subnets have private_ip_google_access = true. VMs without
-public IPs can reach *.googleapis.com through Google's internal network.
-Traffic to Google APIs never leaves Google's infrastructure. This is both
-a security control (no internet exposure for API calls) and a reliability
-feature (Google API calls don't depend on internet NAT availability).
+ALREADY CORRECT (no action needed):
+  [x] .gitignore covers *.tfstate, *.tfvars, .terraform/, *.tfplan, *.tfplan.binary
+  [x] No service account key files (.json) anywhere
+  [x] No credentials or tokens in any file
+  [x] terraform.tfvars.example files are safe templates (no real secrets)
+  [x] .terraform.lock.hcl files are present (should be committed — pins provider versions)
+  [x] .terraform/ directories are excluded by .gitignore
+  [x] All modules have correct relative paths (../../modules/*)
+  [x] Backend config is partial (no bucket name hardcoded in versions.tf)
+  [x] Two workflow files have id-token: write permission for WIF
+  [x] stage.yaml triggers on correct branch and paths
 
-CLOUD NAT
-──────────
-Cloud NAT is scoped to specific subnets (LIST_OF_SUBNETWORKS). Only the GKE
-node subnet and bastion subnet have internet egress. The reserved subnet has
-no internet access by default. Future subnets require explicit opt-in to NAT.
+GITIGNORE STATUS
+----------------
+  Current .gitignore covers:
+    *.tfstate, *.tfstate.*  — state files
+    *.tfvars (except *.tfvars.example)  — values files with secrets
+    .terraform/  — provider binaries and module cache
+    crash.log, crash.*.log  — Terraform crash files
+    *.tfplan, *.tfplan.binary, tfplan, tfplan.binary  — plan binary files
+    override.tf, *_override.tf  — Terraform override files
 
-LEAST PRIVILEGE IAM
-────────────────────
-Every IAM binding in this codebase follows least-privilege:
-
-  Bastion SA: container.developer + logWriter + metricWriter only
-    (no cluster-admin, no storage, no networking)
-
-  Node SA: logWriter + metricWriter + monitoring.viewer + artifactregistry.reader
-    (no GCE operations, no GKE management, no IAM changes)
-
-  IAP/OS Login bindings: scoped to the specific VM instance, not project-wide
-    (can only access this bastion, not any other VM)
-
-  SA user binding: scoped to the bastion SA, not all SAs in the project
-    (cannot impersonate any other SA)
-
-SHIELDED VM / SHIELDED NODES
-──────────────────────────────
-Both the bastion VM and GKE nodes use Shielded VM configuration:
-  enable_secure_boot = true:
-    Cryptographically verifies every component in the boot chain (UEFI,
-    bootloader, kernel, kernel modules). Prevents bootkit attacks where
-    malware embeds itself before the OS loads.
-
-  enable_vtpm = true (bastion) / enable_integrity_monitoring = true (nodes):
-    vTPM stores measured boot state. Integrity monitoring alerts if
-    subsequent boots deviate from the known-good baseline. Detects
-    persistence mechanisms that survive node restarts.
-
-WORKLOAD IDENTITY
-──────────────────
-workload_metadata_config { mode = "GKE_METADATA" } blocks pods from accessing
-the node's raw GCE metadata server. Without this, any pod could call
-http://169.254.169.254/computeMetadata and get the node SA token, effectively
-impersonating the node SA. With GKE_METADATA mode, the metadata server returns
-Workload Identity tokens scoped to the individual pod's Kubernetes SA binding.
-
-OS LOGIN
-─────────
-All SSH key management is replaced by GCP IAM identity. There are no
-authorized_keys files. Revoking a role immediately removes SSH access without
-any cleanup of key files. This eliminates the key rotation problem entirely.
-
-LEGACY METADATA DISABLED
-──────────────────────────
-metadata { disable-legacy-endpoints = "true" } on both the bastion and GKE
-nodes blocks the deprecated v1beta1 GCE metadata API. This API exposed service
-account tokens in an older, less secure format. Disabling it is a GCP security
-best practice since 2019.
-
-BINARY AUTHORIZATION (future)
-───────────────────────────────
-binary_authorization { evaluation_mode = "DISABLED" } is currently set.
-When enabled, Binary Authorization requires container images to be signed by
-a trusted attestor before they can run. This is Phase 2 security hardening —
-set up attestors and signers first, then switch to "PROJECT_SINGLETON_POLICY_ENFORCE".
-
-SECURITY POSTURE SCANNING
-───────────────────────────
-security_posture_config { mode = "BASIC", vulnerability_mode = "VULNERABILITY_BASIC" }
-GKE continuously scans running workloads for:
-  - Configuration issues (containers running as root, missing resource limits,
-    privilege escalation, hostPath volume mounts)
-  - Container image vulnerabilities (Critical and High CVEs from public databases)
-Results visible in GCP Console → Kubernetes Engine → Security Posture.
-BASIC tier is included in GKE Standard pricing at no extra cost.
+  Missing from .gitignore:
+    gcm-diagnose.log  — should be added
 
 
 ================================================================================
-19. ARCHITECTURE DIAGRAM
+SECTION 12 — KNOWN ISSUES AND LIMITATIONS
 ================================================================================
 
-COMPLETE INFRASTRUCTURE DIAGRAM (STAGE)
-─────────────────────────────────────────
+1. BASTION CIDR INCONSISTENCY (stage) — FIXED
+   All files now consistently reference 10.200.50.0/28:
+   stage/main.tf, stage/variables.tf, stage/terraform.tfvars.example, stage/outputs.tf
 
-  DEVELOPER LAPTOP
-        │
-        │  gcloud compute ssh --tunnel-through-iap
-        │  (No public IP needed)
-        ▼
-  ┌─────────────────────────────────────────────┐
-  │  GCP IDENTITY-AWARE PROXY                    │
-  │  35.235.240.0/20                             │
-  │  Authenticates GCP identity before TCP       │
-  │  writes Cloud Audit Log every session        │
-  └──────────────────────┬──────────────────────┘
-                         │ TCP 22 (authenticated)
-                         ▼
-  ┌──────────────────────────────────────────────────────────────────────────┐
-  │  GCP PROJECT: chaiyn-sit  /  REGION: asia-south1                    │
-  │                                                                           │
-  │  ┌───────────────────────────────────────────────────────────────────┐   │
-  │  │  VPC: ximkart-stage-vpc  (10.200.0.0/16)                          │   │
-  │  │                                                                    │   │
-  │  │  ┌─────────────────────────────────┐                              │   │
-  │  │  │  BASTION SUBNET                 │                              │   │
-  │  │  │  10.200.50.0/28                 │                              │   │
-  │  │  │                                 │                              │   │
-  │  │  │  ┌───────────────────────────┐  │                              │   │
-  │  │  │  │ BASTION VM                │  │ TCP 443                      │   │
-  │  │  │  │ ximkart-stage-bastion     │──┼──────────────────────────►  │   │
-  │  │  │  │ e2-medium, Debian 12      │  │                              │   │
-  │  │  │  │ No public IP              │  │                              │   │
-  │  │  │  │ OS Login, Shielded VM     │  │                              │   │
-  │  │  │  │ SA: bastion-sa            │  │                              │   │
-  │  │  │  │                           │  │                              │   │
-  │  │  │  │ Installed:                │  │                              │   │
-  │  │  │  │  gcloud / kubectl         │  │                              │   │
-  │  │  │  │  gke-auth-plugin          │  │                              │   │
-  │  │  │  │  terraform                │  │                              │   │
-  │  │  │  └───────────────────────────┘  │                              │   │
-  │  │  └─────────────────────────────────┘                              │   │
-  │  │                │                                                  │   │
-  │  │                │ Cloud NAT (outbound internet, startup script)    │   │
-  │  │                │                                                  │   │
-  │  │  ┌─────────────────────────────────────────────────────────────┐ │   │
-  │  │  │  GKE NODE SUBNET                                             │ │   │
-  │  │  │  10.200.28.0/22 (primary)                                    │ │   │
-  │  │  │  10.201.0.0/16  (pods secondary — alias IPs)                 │ │   │
-  │  │  │  10.202.0.0/20  (services secondary — ClusterIP)             │ │   │
-  │  │  │  Private Google Access: ON / Flow Logs: ON                   │ │   │
-  │  │  │                                                              │ │   │
-  │  │  │  ┌──────────────────┐  ┌──────────────────────────────────┐ │ │   │
-  │  │  │  │  SYSTEM POOL     │  │  GENERAL POOL (app)               │ │ │   │
-  │  │  │  │  1-2 nodes/zone  │  │  1-3 nodes/zone                   │ │ │   │
-  │  │  │  │  e2-standard-2   │  │  e2-standard-2                    │ │ │   │
-  │  │  │  │  Taint: NoSched  │  │  No taint                         │ │ │   │
-  │  │  │  │  system-pool tag │  │  app-pool tag                     │ │ │   │
-  │  │  │  │                  │  │                                    │ │ │   │
-  │  │  │  │  CoreDNS         │  │  sl-api-prod                      │ │ │   │
-  │  │  │  │  metrics-server  │  │  sl-app-prod                      │ │ │   │
-  │  │  │  │  Cilium agents   │  │  Application pods                 │ │ │   │
-  │  │  │  └────────┬─────────┘  └──────────────┬───────────────────┘ │ │   │
-  │  │  │           └─────────────────┬──────────┘                    │ │   │
-  │  │  │                             │ (VPC-native pod IPs)           │ │   │
-  │  │  │            GKE CLUSTER: ximkart-stage-gke                    │ │   │
-  │  │  │            Regional, 3 zones (a/b/c)                         │ │   │
-  │  │  │            Dataplane V2 (Cilium/eBPF)                        │ │   │
-  │  │  │            Workload Identity enabled                         │ │   │
-  │  │  │            REGULAR release channel                           │ │   │
-  │  │  └─────────────────────────────────────────────────────────────┘ │   │
-  │  │                             │                                    │   │
-  │  │  ┌──────────────────────────┼────────────────────────────────┐  │   │
-  │  │  │  CONTROL PLANE VPC       │                                 │  │   │
-  │  │  │  172.16.1.0/28           │  TCP 443/10250                  │  │   │
-  │  │  │  (Google-managed, peered)◄─────────────────────────────── │  │   │
-  │  │  │  GKE API server          │  Bidirectional (nodes↔master)  │  │   │
-  │  │  │  etcd, scheduler, etc.   │                                 │  │   │
-  │  │  └──────────────────────────┴────────────────────────────────┘  │   │
-  │  │                                                                   │   │
-  │  │  ┌─────────────────────────────────────────────────────────────┐ │   │
-  │  │  │  NETWORKING                                                   │ │   │
-  │  │  │  Cloud Router: ximkart-stage-router (ASN 64514)              │ │   │
-  │  │  │  Cloud NAT:    ximkart-stage-nat                              │ │   │
-  │  │  │    Scope: GKE node subnet + bastion subnet                   │ │   │
-  │  │  │    IPs:   AUTO_ONLY (Google-managed ephemeral)               │ │   │
-  │  │  └─────────────────────────────────────────────────────────────┘ │   │
-  │  │                                                                   │   │
-  │  │  ┌─────────────────────────────────────────────────────────────┐ │   │
-  │  │  │  RESERVED SUBNET                                              │ │   │
-  │  │  │  ximkart-stage-reserved  10.200.40.0/24                      │ │   │
-  │  │  │  No NAT / No secondary ranges / Not yet used                 │ │   │
-  │  │  └─────────────────────────────────────────────────────────────┘ │   │
-  │  └───────────────────────────────────────────────────────────────────┘   │
-  │                                                                           │
-  │  EGRESS PATHS:                                                            │
-  │    Nodes/Bastion → Google APIs:  Private Google Access (internal)        │
-  │    Nodes/Bastion → Internet:     Cloud NAT → ephemeral public IP         │
-  │                                                                           │
-  └───────────────────────────────────────────────────────────────────────────┘
-                    │                          │
-                    │ Cloud NAT (outbound)     │ Private Google Access
-                    ▼                          ▼
-               INTERNET                  GOOGLE APIS
-           (Docker Hub, apt,          (Cloud Logging,
-            GitHub, etc.)              Monitoring,
-                                       GCS, GKE API,
-                                       Artifact Registry)
+2. PROD HAS NO BASTION MODULE
+   prod/main.tf does not wire the bastion module. prod/terraform.tfvars
+   defines all bastion variables (including bastion_subnet_cidr=10.100.50.0/28)
+   and prod/master_authorized_networks includes the prod bastion subnet CIDR.
+   The bastion module needs to be added to prod/main.tf, and the missing variable
+   declarations need to be added to prod/variables.tf.
+
+3. PROD VARIABLES.TF HAD STALE XIMKART DEFAULTS — FIXED
+   All defaults in prod/variables.tf now use chaiyn-* names.
+
+4. STAGE.YAML APPLIES UNCONDITIONALLY
+   The plan exit-code detection in stage.yaml is commented out. Every push to
+   the stage branch runs terraform apply even when there are no changes.
+   The terraform-apply.yml workflow has the correct conditional logic.
+
+5. INTERNET EGRESS ON BASTION IS PERMANENT
+   The bastion-internet-egress firewall rule (TCP 80/443 to 0.0.0.0/0) is
+   a permanent Terraform resource. The comment says it can be removed after
+   first boot, but doing so requires a manual Terraform change. This is a
+   known trade-off between hardening and operational convenience.
+
+6. BINARY AUTHORIZATION DISABLED
+   binary_authorization { evaluation_mode = "DISABLED" } in gke/main.tf.
+   Phase 2 security hardening: configure attestors and image signing, then
+   switch to "PROJECT_SINGLETON_POLICY_ENFORCE".
+
+7. PROD DELETION_PROTECTION SET TO FALSE IN TFVARS
+   prod/terraform.tfvars sets deletion_protection=false, which overrides the
+   prod/variables.tf default of true. For production, this should be true
+   to prevent accidental cluster deletion.
+
+8. NO PROD WORKFLOW
+   .github/workflows/ has stage.yaml and terraform-apply.yml (stage only).
+   There is no prod deployment workflow. Prod applies must be run manually
+   from a local terminal with appropriate credentials.
 
 
 ================================================================================
-20. IMPORTANT NOTES AND DESIGN DECISIONS
+SECTION 13 — NAMING CONVENTIONS
 ================================================================================
 
-WHY BASTION IS ON ITS OWN SUBNET
-──────────────────────────────────
-The bastion lives in 10.200.50.0/28, separate from the GKE node subnet
-(10.200.28.0/22). This is intentional:
+All resources follow the pattern: {project}-{environment}-{service}[-{detail}]
 
-  1. Firewall rule isolation:
-     GKE firewall rules target tag ximkart-stage-gke-node. Bastion rules target
-     tag bastion-host. The 8 GKE rules never apply to the bastion VM and vice
-     versa. A misconfiguration in node rules cannot accidentally open SSH access
-     to nodes.
+Stage resources:
+  chaiyn-stage-vpc              VPC network
+  chaiyn-stage-gke-nodes        GKE node subnet
+  chaiyn-stage-reserved         Reserved subnet
+  chaiyn-stage-bastion-subnet   Bastion dedicated subnet
+  chaiyn-stage-router           Cloud Router
+  chaiyn-stage-nat              Cloud NAT
+  chaiyn-stage-gke              GKE cluster name
+  chaiyn-stage-gke-node         Network tag on all GKE nodes
+  chaiyn-stage-bastion          Bastion VM
+  chaiyn-stage-bastion-sa       Bastion service account
+  bastion-host                  Network tag on bastion VM
 
-  2. Flow log clarity:
-     VPC flow logs show the source subnet clearly. Bastion traffic (10.200.50.x)
-     is visually distinct from node traffic (10.200.28.x–31.x) in logs.
-
-  3. Blast radius:
-     If the bastion were on the node subnet, a compromised bastion would be
-     on the same network segment as nodes. A dedicated subnet means bastion
-     and nodes are isolated at the network layer, not just at the firewall layer.
-
-  4. master_authorized_networks precision:
-     The bastion subnet (10.200.50.0/28) is explicitly listed in
-     master_authorized_networks alongside the VPC CIDR. This makes the
-     security intent clear: only the bastion can run kubectl, not arbitrary
-     VMs that might be added to the VPC in the future.
-
-WHY MASTER AUTHORIZED NETWORKS ONLY ALLOWS VPC CIDR + BASTION SUBNET
-──────────────────────────────────────────────────────────────────────
-Laptop IPs were removed from master_authorized_networks. Reasons:
-  1. Laptop IPs change (home, office, VPN, coffee shop)
-  2. Keeping laptop IPs in sync with tfvars requires a PR for every location change
-  3. Laptop IPs appear in Terraform state and PR history as plaintext
-  4. A single bastion handles all kubectl access with full auditability (IAP logs)
-
-The VPC CIDR (10.200.0.0/16) is listed because it covers all current and future
-private VMs in the VPC. The explicit bastion subnet entry (10.200.50.0/28) is
-belt-and-suspenders documentation — the VPC CIDR already covers it.
-
-WHY PRIVATE GOOGLE ACCESS IS ENABLED
-───────────────────────────────────────
-All three stage subnets have private_ip_google_access = true. Without this,
-VMs with no public IP cannot reach *.googleapis.com at all (DNS would return
-public IPs that Cloud NAT could translate, but this is slower and uses NAT quota).
-With Private Google Access, Google API calls:
-  - Take a shorter, faster internal Google network path
-  - Never traverse Cloud NAT (don't consume NAT ports or IPs)
-  - Cannot be blocked by internet outages
-  - Don't count against Cloud NAT logging/monitoring thresholds
-
-WHY CLOUD NAT IS REQUIRED
-───────────────────────────
-GKE nodes have no public IPs (enable_private_nodes = true). Without Cloud NAT:
-  - Nodes cannot pull container images from public registries
-  - Pods cannot call external APIs
-  - apt-get update fails on the bastion
-  - Any application making outbound internet calls fails silently
-
-Cloud NAT provides outbound-only internet access. It is impossible to initiate
-inbound connections to nodes through NAT — the connection direction enforcement
-is handled by GCP's network infrastructure.
-
-WHY kubectl MUST USE gke-gcloud-auth-plugin
-─────────────────────────────────────────────
-GKE deprecated the legacy kubectl authentication method (kubeconfig with
-certificate-based auth) in favor of the gke-gcloud-auth-plugin, which fetches
-short-lived OAuth2 tokens from GCP IAM on each kubectl invocation. The plugin:
-  - Gets a fresh token every time kubectl is run (token lifetime ~60 minutes)
-  - Uses the active gcloud credentials (ADC or the account from gcloud auth login)
-  - Requires USE_GKE_GCLOUD_AUTH_PLUGIN=True in the shell environment
-  - Is installed by the bastion startup script alongside kubectl
-
-WHY THERE IS NO PUBLIC IP ANYWHERE
-────────────────────────────────────
-  GKE nodes:  enable_private_nodes = true → no public IPs on nodes
-  Bastion VM: no access_config block in network_interface → no public IP
-  Cloud NAT:  ephemeral IPs assigned to Cloud Router, not to VMs
-  Control plane: managed by Google, no engineer-facing IP
-
-The only externally-reachable endpoint is the GKE API server URL (for kubectl),
-which is protected by master_authorized_networks. Engineers connect via IAP
-(authenticated tunnel) not by reaching any public IP.
-
-WHY SEPARATE TERRAFORM ROOTS FOR STAGE AND PROD
-─────────────────────────────────────────────────
-Stage and prod each have their own directory with independent state files.
-
-Alternative: Terraform workspaces share .tf files and differ only in variables.
-
-Separate roots are safer because:
-  - State files are completely independent (a corrupt stage state cannot affect prod)
-  - Switching workspaces is a one-command action; a mistake means wrong environment
-  - Separate roots make it structurally impossible to accidentally apply stage config to prod
-  - Different reviewers / approval gates can be enforced at the directory level in CI
-
-WHY GCS BACKEND USES PARTIAL CONFIG (no bucket name in .tf files)
-──────────────────────────────────────────────────────────────────
-The backend block contains no bucket name:
-  backend "gcs" {}
-
-Bucket name is passed at runtime:
-  terraform init -backend-config="bucket=YOUR-BUCKET" -backend-config="prefix=stage/gke"
-
-This keeps the bucket name out of committed .tf files (the bucket name is a
-secret, not a project constant). It also means the same .tf files can be
-re-initialized against a different bucket (disaster recovery, bucket migration).
-
-WHY DATAPLANE V2 (eBPF/Cilium) IS USED
-─────────────────────────────────────────
-datapath_provider = "ADVANCED_DATAPATH" replaces the traditional kube-proxy
-and iptables with a Cilium eBPF data plane. Benefits:
-  - O(1) service lookup (eBPF hash table) vs O(n) iptables rules
-  - Built-in network policy enforcement without a separate CNI
-  - Better observability (Cilium Hubble for network flow visibility)
-  - Required for GKE Dataplane V2 features (Advanced Network Policy, etc.)
-
-iptables performance degrades linearly as Services are added (GKE installs one
-iptables rule per Service endpoint). With 50+ microservices, this becomes
-measurable latency. eBPF scales to thousands of services with constant lookup time.
+Production resources:
+  chaiyn-prod-vpc               VPC network
+  chaiyn-prod-gke-nodes         GKE node subnet
+  chaiyn-prod-master            Reserved subnet
+  chaiyn-prod-router            Cloud Router
+  chaiyn-prod-nat               Cloud NAT
+  chaiyn-gke-prod               GKE cluster name (note: reversed word order vs stage)
+  chaiyn-prod-gke-node          Network tag on all GKE nodes
+  chaiyn-prod-bastion           Bastion VM (pending)
+  chaiyn-prod-bastion-sa        Bastion service account (pending)
 
 
 ================================================================================
-21. FINAL GOAL — WHAT A NEW ENGINEER NEEDS TO KNOW
+SECTION 14 — FINAL AUDIT SUMMARY
 ================================================================================
 
-TO ACCESS THE CLUSTER
-──────────────────────
-1. Authenticate: gcloud auth login
-2. SSH to bastion:
-     gcloud compute ssh ximkart-stage-bastion \
-       --zone=asia-south1-a \
-       --project=chaiyn-sit \
-       --tunnel-through-iap
-3. Run kubectl (pre-configured): kubectl get nodes
+TOTAL FILES ANALYZED:        34 Terraform source files + 2 workflow files + 2 .tfvars.example
+TERRAFORM MODULES:           6  (vpc, subnet, nat, firewall, gke, bastion)
+ENVIRONMENTS:                2  (stage, prod)
+GCP RESOURCES — STAGE:      29  (via all 6 modules)
+GCP RESOURCES — PROD:       18  (via 5 modules — no bastion)
+TOTAL GCP RESOURCES:        47  across both environments
 
-TO DEPLOY A CHANGE
-───────────────────
-1. Create a feature branch
-2. Edit Terraform files under terraform/environments/stage/ or terraform/modules/
-3. Open a PR → GitHub Actions runs fmt/validate/plan, posts PR comment with diff
-4. Merge to main → GitHub Actions applies stage automatically
-5. GitHub waits for reviewer to approve → applies prod
+NETWORKING SUMMARY:
+  Stage VPC CIDR:   10.200.0.0/16  |  Prod VPC CIDR:  10.100.0.0/16
+  All nodes private (no public IPs)
+  All egress via Cloud NAT (outbound-only)
+  kubectl access via IAP bastion only
+  Private Google Access on all subnets
 
-TO MAKE TERRAFORM CHANGES LOCALLY
-───────────────────────────────────
-  cd terraform/environments/stage
-  gcloud auth application-default login
-  terraform init -backend-config="bucket=YOUR-BUCKET" -backend-config="prefix=stage/gke"
-  terraform plan
-  terraform apply
+SECURITY SUMMARY:
+  No JSON key files anywhere
+  Workload Identity Federation for CI/CD
+  IAP-only bastion (no public IP)
+  Shielded VMs (nodes + bastion)
+  OS Login (no SSH key management)
+  GKE_METADATA mode (Workload Identity on nodes)
+  Explicit deny-all ingress rule with audit logging
 
-TO ADD A NEW ENGINEER'S ACCESS TO THE BASTION
-───────────────────────────────────────────────
-Update ops_user_identity in terraform/environments/stage/terraform.tfvars to the
-new engineer's GCP identity (format: user:email@domain.com). Run terraform apply.
-The new engineer needs no SSH keys — IAP + OS Login handles everything.
+MISSING FILES:
+  None — all modules complete, all referenced paths valid.
 
-RESOURCE NAMING CONVENTION
-────────────────────────────
-All resources follow: {project}-{environment}-{service}[-{detail}]
-  ximkart-stage-vpc
-  ximkart-stage-gke-nodes
-  ximkart-stage-bastion
-  ximkart-stage-bastion-subnet
-  ximkart-stage-gke (cluster)
-  ximkart-stage-gke-node (network tag on all GKE nodes)
-  bastion-host (network tag on bastion VM)
+COMPLETED FIXES (applied during this audit session):
+  [x] prod/main.tf, variables.tf, tfvars.example — all ximkart-* names replaced
+  [x] stage/main.tf, variables.tf, tfvars.example, outputs.tf — bastion CIDR 10.200.50.0/28
+  [x] README.md — all ximkart-* resource names replaced with chaiyn-*
 
-CRITICAL FILES
-───────────────
-  terraform/environments/stage/main.tf         — module wiring (what gets created)
-  terraform/environments/stage/terraform.tfvars — actual values (project ID, CIDRs)
-  terraform/environments/stage/variables.tf    — variable definitions with defaults
-  terraform/environments/stage/outputs.tf      — what terraform output shows
-  terraform/modules/bastion/main.tf            — bastion VM, IAM, firewall, subnet
-  terraform/modules/gke/main.tf                — GKE cluster and node pools
-  terraform/modules/firewall/main.tf           — all 8 GKE firewall rules
-  .github/workflows/terraform.yaml             — CI/CD pipeline definition
+REMAINING ACTIONS BEFORE GITHUB PUSH:
+  1. DELETE terraform.tfstate (root)          — contains TLS certs + cluster endpoint
+  2. DELETE terraform/environments/stage/tfplan
+  3. DELETE terraform/environments/stage/bastion.tfplan
+  4. DELETE gcm-diagnose.log (root)           — already in .gitignore but delete anyway
+  5. Fix terraform-apply.yml: move hardcoded WIF/SA/bucket to repository vars
+  6. Fix stage.yaml: move hardcoded ops_user_identity to repository var
+  7. Fix stage.yaml: restore plan exit-code logic (conditional apply)
+  8. Add missing bastion variable declarations to prod/variables.tf
 
-WHAT MUST BE PRE-CREATED (not managed by this Terraform)
-──────────────────────────────────────────────────────────
-The following must exist in chaiyn-sit BEFORE the first terraform apply.
-See Section 16 for the complete step-by-step checklist.
-
-  terraform-github@chaiyn-sit.iam.gserviceaccount.com
-    — GitHub CI/CD SA. Cannot be created by Terraform (it IS Terraform's auth identity).
-    — Requires: compute.networkAdmin, container.admin, iam.serviceAccountAdmin,
-                iam.serviceAccountUser, resourcemanager.projectIamAdmin, storage.admin
-
-  ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-    — Stage GKE node SA. Referenced in terraform.tfvars as node_service_account.
-    — Requires: logging.logWriter, monitoring.metricWriter, monitoring.viewer,
-                artifactregistry.reader
-
-  ximkart-prod-gke-nodes@chaiyn-sit.iam.gserviceaccount.com
-    — Production GKE node SA. Same roles as stage.
-
-  GCS state bucket
-    — terraform init cannot run without it. Name goes into TF_STATE_BUCKET secret.
-
-  Workload Identity Federation pool + provider
-    — Links GitHub OIDC to GCP. Provider name goes into GCP_WIF_PROVIDER secret.
-    — [⚙ TO CONFIGURE: requires your GitHub org/repo name]
-
-  GCP APIs enabled
-    — compute, container, iam, iamcredentials, sts, logging, monitoring,
-      artifactregistry, iap
-
-  GitHub repository secrets (5 secrets)
-    — GCP_WIF_PROVIDER, GCP_SA_EMAIL, TF_STATE_BUCKET, TF_PROJECT_ID,
-      TF_NODE_SERVICE_ACCOUNT
-    — [⚙ TO CONFIGURE: set in GitHub repository settings]
+REPOSITORY STATUS:
+  Infrastructure code:   COMPLETE and functional
+  Naming/comments:       CLEAN — zero ximkart references remain
+  GitHub readiness:      NEARLY READY — items 1-4 (file deletions) are blockers
 
 ================================================================================
 END OF ENGINEERING HANDOVER DOCUMENT
-Last updated: 2026-07-01
-Project: ximkart GCP Infrastructure
-GCP Project ID: chaiyn-sit  |  Project Number: 336480893213
-Region: asia-south1 (Mumbai)
-Deployment Status: NOT YET DEPLOYED — fresh customer project, prerequisites pending
-Stage environment: CODE-READY (29 resources defined — awaiting Section 16 checklist)
-Production environment: CODE-READY (18 resources defined — awaiting first apply)
-GitHub Actions: Changed-Path Multi-Env, WIF auth, stage auto-apply, prod manual gate
-Bastion: IAP-only (no public IP), dedicated /28 subnet (10.200.50.0/28),
-         OS Login, Shielded VM, startup script installs gcloud/kubectl/terraform
-CI/CD SA: terraform-github@chaiyn-sit.iam.gserviceaccount.com (pre-created manually)
-Node SA:  ximkart-stage-gke-nodes@chaiyn-sit.iam.gserviceaccount.com (pre-created manually)
-
-CONFIGURATION ITEMS REQUIRING CUSTOMER INPUT
-─────────────────────────────────────────────
-  [⚙] TF_STATE_BUCKET secret — bucket name chosen by customer (Section 16, Step 2)
-  [⚙] GCP_WIF_PROVIDER secret — WIF provider resource name (Section 16, Step 6)
-  [⚙] GitHub org/repo name in WIF attribute condition (Section 16, Step 6)
-  [⚙] ops_user_identity in terraform.tfvars — engineer's GCP identity for bastion access
-================================================================================
-
-
-================================================================================
-DOCUMENT UPDATE SUMMARY — 2026-07-01
-Project migration: ccd-poc-project → chaiyn-sit (Project Number: 336480893213)
-================================================================================
-
-SECTIONS MODIFIED
-──────────────────
-  Header:       Deployment status added (NOT YET DEPLOYED), project number added
-  Section 1:    Project Overview — updated env status, added CI/CD auth flow diagram,
-                added first-deployment notice
-  Section 2:    Resource Inventory — updated headers to reflect not-yet-deployed state
-  Section 3:    Architecture Workflow — added WIF SA name to apply-stage auth step
-  Section 9:    IAM Documentation — added SA summary table, expanded node SA and
-                CI/CD SA entries with purpose/why/creation details, added
-                "why terraform-github is not managed by Terraform" explanation
-  Section 15:   Commands — added bucket name placeholder note to terraform init,
-                updated ENABLING REQUIRED GCP APIs and CREATING sections with
-                Section 16 cross-references, added production node SA creation
-  Section 16:   NEW — Pre-deployment Checklist (8 steps: APIs, state bucket, CI/CD SA,
-                IAM roles, node SAs, WIF, GitHub secrets, verification + first deploy)
-  Sections 17-21: Renumbered from 16-20 to make space for new Section 16
-  Section 21:   Final Goal — expanded WHAT IS PRE-CREATED with full SA details
-                and [⚙ TO CONFIGURE] markers
-  Footer:       Deployment status, CI/CD SA, Node SA, config items summary
-
-PROJECT-SPECIFIC VALUES UPDATED (ccd-poc-project → chaiyn-sit)
-────────────────────────────────────────────────────────────────
-  All ~50 occurrences of ccd-poc-project → chaiyn-sit (done in prior session)
-  Project number 336480893213 added to header, Section 1, WIF commands, footer
-  terraform-github@ccd-poc-project → terraform-github@chaiyn-sit (2 occurrences)
-  node SA emails updated:
-    ximkart-stage-gke-nodes@ccd-poc-project → @chaiyn-sit
-    ximkart-prod-gke-nodes@ccd-poc-project  → @chaiyn-sit
-  bastion SA email: ximkart-stage-bastion-sa@ccd-poc-project → @chaiyn-sit
-  workload_pool: ccd-poc-project.svc.id.goog → chaiyn-sit.svc.id.goog
-  All gcloud --project= flags updated throughout
-
-PLACEHOLDERS REQUIRING CUSTOMER CONFIGURATION
-───────────────────────────────────────────────
-  [⚙] YOUR-STATE-BUCKET-NAME
-        Where: Section 15 (Commands), Section 16 Step 2
-        What:  Globally unique GCS bucket name for Terraform state
-        Action: Choose a name, create the bucket, set TF_STATE_BUCKET GitHub Secret
-
-  [⚙] GCP_WIF_PROVIDER (GitHub Secret)
-        Where: Section 16 Step 6 and Step 7
-        What:  Full WIF provider resource name
-               Format: projects/336480893213/locations/global/workloadIdentityPools/...
-        Action: Complete Step 6, then copy the output into the GitHub Secret
-
-  [⚙] YOUR-GITHUB-ORG/YOUR-REPO-NAME (in WIF attribute condition)
-        Where: Section 16 Step 6
-        What:  GitHub org and repository name used to scope WIF access
-        Action: Replace with actual values before running Step 6 commands
-
-  [⚙] ops_user_identity (in terraform/environments/stage/terraform.tfvars)
-        Where: terraform.tfvars line 81
-        Current value: "user:devashish.prajapat@ankercloud.com"
-        What:  The GCP identity of the engineer who will SSH into the bastion
-        Action: Update to the customer engineer's GCP identity before first apply
-
-  [⚙] TF_STATE_BUCKET (GitHub Secret)
-        Where: Section 16 Step 7
-        Action: Set to the bucket name chosen in Step 2
-
-ITEMS THAT DO NOT NEED CUSTOMER CONFIGURATION
-──────────────────────────────────────────────
-  All CIDR ranges — unchanged (networking design preserved)
-  All resource names — unchanged (ximkart-* naming preserved)
-  All Terraform module code — no changes made to .tf files
-  GitHub Actions workflow — uses secrets throughout, no hardcoded values
-  GKE architecture, node pools, firewall rules — all preserved exactly
+Project:         chaiyn GCP Infrastructure
+Stage project:   chaiyn-sit   (Project Number: 336480893213)
+Prod project:    chaiyn-production
+Region:          asia-south1 (Mumbai)
+Last updated:    2026-07-08
 ================================================================================

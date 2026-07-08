@@ -66,7 +66,7 @@ output "bastion_name" {
 }
 
 output "bastion_internal_ip" {
-  description = "Bastion internal IP (inside dedicated bastion subnet 10.200.32.0/28)"
+  description = "Bastion internal IP (inside dedicated bastion subnet 10.200.50.0/28)"
   value       = module.bastion.bastion_internal_ip
 }
 

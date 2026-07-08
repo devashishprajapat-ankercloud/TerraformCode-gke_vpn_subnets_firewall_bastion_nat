@@ -4,19 +4,82 @@
 # GCM diagnostic logs
 gcm-diagnose.log
 
-# Terraform state and sensitive files — never commit these
+# ============================================================
+# Terraform — sensitive and generated files
+# ============================================================
+
+# State files (contain secrets: certs, endpoints, SA tokens)
 *.tfstate
 *.tfstate.*
+
+# Variable files (may contain project IDs, SA emails, identities)
 *.tfvars
 !*.tfvars.example
+
+# Provider plugin cache and module downloads
 .terraform/
-# .terraform.lock.hcl is intentionally NOT ignored — commit it to pin provider versions
+
+# Provider version lock — KEEP THIS (pins provider versions)
+# .terraform.lock.hcl is intentionally NOT ignored
+
+# Crash logs
 crash.log
 crash.*.log
+
+# Plan binaries (contain sensitive resource attributes)
 *.tfplan
 *.tfplan.binary
 tfplan
+tfplan.binary
+
+# Override files (local dev only)
 override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+
+# CLI config
+.terraformrc
+terraform.rc
+
+# ============================================================
+# Secrets and credentials — never commit
+# ============================================================
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+*-key.json
+*_key.json
+service-account*.json
+serviceaccount*.json
+credentials.json
+kubeconfig
+.kube/
+
+# ============================================================
+# OS and editor noise
+# ============================================================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# IDE directories
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Backup files
+*.bak
+*.orig
+*.backup

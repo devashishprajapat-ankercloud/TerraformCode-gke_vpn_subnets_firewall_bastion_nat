@@ -18,21 +18,21 @@ project_id = "chaiyn-production"
 region      = "asia-south1"
 environment = "prod"
 
-vpc_name = "ximkart-prod-vpc"
+vpc_name = "chaiyn-prod-vpc"
 
-gke_node_subnet_name          = "ximkart-prod-gke-nodes"
+gke_node_subnet_name          = "chaiyn-prod-gke-nodes"
 gke_node_subnet_cidr          = "10.100.28.0/22"
-future_subnet_name            = "ximkart-prod-reserved"
+future_subnet_name            = "chaiyn-prod-reserved"
 future_subnet_cidr            = "10.100.40.0/24"
 pods_secondary_range_name     = "gke-pods"
 pods_cidr                     = "10.101.0.0/16"
 services_secondary_range_name = "gke-services"
 services_cidr                 = "10.102.0.0/20"
 
-router_name = "ximkart-prod-router"
-nat_name    = "ximkart-prod-nat"
+router_name = "chaiyn-prod-router"
+nat_name    = "chaiyn-prod-nat"
 
-cluster_name           = "ximkart-prod-gke"
+cluster_name           = "chaiyn-gke-prod"
 master_ipv4_cidr_block = "172.16.0.0/28"
 release_channel        = "REGULAR"
 deletion_protection    = true
@@ -49,7 +49,7 @@ master_authorized_networks = [
 ]
 
 # GCP Service Account email for GKE nodes (pre-created with logging/monitoring/registry roles).
-node_service_account = "ximkart-prod-gke-nodes@chaiyn-production.iam.gserviceaccount.com"
+node_service_account = "chaiyn-prod-gke-nodes@chaiyn-production.iam.gserviceaccount.com"
 
 system_pool_machine_type = "e2-standard-2"
 system_pool_min_nodes    = 1
@@ -59,10 +59,10 @@ app_pool_machine_type = "e2-standard-4"
 app_pool_min_nodes    = 2
 app_pool_max_nodes    = 10
 
-node_tags = ["ximkart-prod-gke-node"]
+node_tags = ["chaiyn-prod-gke-node"]
 
 node_labels = {
   "managed-by" = "terraform"
-  "cluster"    = "ximkart-prod-gke"
+  "cluster"    = "chaiyn-gke-prod"
   "env"        = "prod"
 }

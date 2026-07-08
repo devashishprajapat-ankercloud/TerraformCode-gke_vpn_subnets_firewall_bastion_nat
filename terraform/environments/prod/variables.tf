@@ -30,7 +30,7 @@ variable "environment" {
 variable "vpc_name" {
   description = "Name of the VPC network"
   type        = string
-  default     = "ximkart-prod-vpc"
+  default     = "chaiyn-prod-vpc"
 }
 
 # ------------------------------------------------------------------------------
@@ -39,7 +39,7 @@ variable "vpc_name" {
 variable "gke_node_subnet_name" {
   description = "Name of the GKE node subnet"
   type        = string
-  default     = "ximkart-prod-gke-nodes"
+  default     = "chaiyn-prod-gke-nodes"
 }
 
 variable "gke_node_subnet_cidr" {
@@ -51,7 +51,7 @@ variable "gke_node_subnet_cidr" {
 variable "future_subnet_name" {
   description = "Name of the reserved future-use subnet"
   type        = string
-  default     = "ximkart-prod-reserved"
+  default     = "chaiyn-prod-reserved"
 }
 
 variable "future_subnet_cidr" {
@@ -90,13 +90,13 @@ variable "services_cidr" {
 variable "router_name" {
   description = "Name of the Cloud Router"
   type        = string
-  default     = "ximkart-prod-router"
+  default     = "chaiyn-prod-router"
 }
 
 variable "nat_name" {
   description = "Name of the Cloud NAT"
   type        = string
-  default     = "ximkart-prod-nat"
+  default     = "chaiyn-prod-nat"
 }
 
 # ------------------------------------------------------------------------------
@@ -105,7 +105,7 @@ variable "nat_name" {
 variable "cluster_name" {
   description = "Name of the GKE cluster"
   type        = string
-  default     = "ximkart-prod-gke"
+  default     = "chaiyn-gke-prod"
 }
 
 variable "master_ipv4_cidr_block" {
@@ -187,7 +187,7 @@ variable "app_pool_max_nodes" {
 variable "node_tags" {
   description = "Network tags applied to all GKE nodes — used by firewall rules"
   type        = list(string)
-  default     = ["ximkart-prod-gke-node"]
+  default     = ["chaiyn-prod-gke-node"]
 }
 
 variable "node_labels" {
@@ -195,6 +195,6 @@ variable "node_labels" {
   type        = map(string)
   default = {
     "managed-by" = "terraform"
-    "cluster"    = "ximkart-prod-gke"
+    "cluster"    = "chaiyn-gke-prod"
   }
 }

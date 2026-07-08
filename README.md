@@ -1,6 +1,6 @@
 # GCP GKE Production Infrastructure — Terraform
 
-**Project:** ximkart  
+**Project:** chaiyn  
 **Environment:** Production  
 **Region:** asia-south1 (Mumbai)  
 **Migration source:** AWS ECS (STPL-PROD-VPC)  
@@ -112,10 +112,10 @@ gcp terraform/
 │  GCP Project  (asia-south1)                                          │
 │                                                                       │
 │  ┌────────────────────────────────────────────────────────────────┐  │
-│  │  VPC: ximkart-prod-vpc  (10.100.0.0/16)                       │  │
+│  │  VPC: chaiyn-prod-vpc  (10.100.0.0/16)                       │  │
 │  │                                                                │  │
 │  │  ┌──────────────────────────────────────────────────────────┐ │  │
-│  │  │  Subnet: ximkart-prod-gke-nodes  (10.100.28.0/22)       │ │  │
+│  │  │  Subnet: chaiyn-prod-gke-nodes  (10.100.28.0/22)       │ │  │
 │  │  │  Private Google Access: ENABLED                          │ │  │
 │  │  │  Flow Logs: ENABLED                                      │ │  │
 │  │  │                                                          │ │  │
@@ -131,18 +131,18 @@ gcp terraform/
 │  │  │          │                        │                      │ │  │
 │  │  │          └────────────────────────┘                      │ │  │
 │  │  │                       │                                  │ │  │
-│  │  │              GKE: ximkart-prod-gke                       │ │  │
+│  │  │              GKE: chaiyn-gke-prod                       │ │  │
 │  │  │              Private Regional Cluster                     │ │  │
 │  │  │              Control Plane: 172.16.0.0/28                │ │  │
 │  │  └──────────────────────────────────────────────────────────┘ │  │
 │  │                                                                │  │
 │  │  ┌──────────────────────────────────────────────────────────┐ │  │
-│  │  │  Subnet: ximkart-prod-reserved  (10.100.40.0/24)        │ │  │
+│  │  │  Subnet: chaiyn-prod-reserved  (10.100.40.0/24)        │ │  │
 │  │  │  Reserved for future workloads                           │ │  │
 │  │  └──────────────────────────────────────────────────────────┘ │  │
 │  │                                                                │  │
-│  │  Cloud Router: ximkart-prod-router (ASN 64514)               │  │
-│  │  Cloud NAT:    ximkart-prod-nat    (GKE subnet only)         │  │
+│  │  Cloud Router: chaiyn-prod-router (ASN 64514)               │  │
+│  │  Cloud NAT:    chaiyn-prod-nat    (GKE subnet only)         │  │
 │  │                                                                │  │
 │  └────────────────────────────────────────────────────────────────┘  │
 │                                                                       │
@@ -160,12 +160,12 @@ gcp terraform/
 
 | AWS Concept | AWS Value | GCP Equivalent | GCP Value |
 |---|---|---|---|
-| VPC | STPL-PROD-VPC (10.10.0.0/16) | VPC Network | ximkart-prod-vpc (10.100.0.0/16) |
+| VPC | STPL-PROD-VPC (10.10.0.0/16) | VPC Network | chaiyn-prod-vpc (10.100.0.0/16) |
 | Region | ap-south-1 (Mumbai) | Region | asia-south1 (Mumbai) |
 | Availability Zone (2 AZs) | ap-south-1a / ap-south-1b | Zone | GKE auto-spreads across a/b/c |
 | Private App Subnet 1a | 10.10.30.0/24 | GKE Node Subnet | 10.100.28.0/22 (regional) |
 | Private App Subnet 1b | 10.10.40.0/24 | Reserved Subnet | 10.100.40.0/24 (future use) |
-| NAT Gateway | 1 shared, in 10.10.10.0/24 | Cloud NAT | ximkart-prod-nat (auto IPs) |
+| NAT Gateway | 1 shared, in 10.10.10.0/24 | Cloud NAT | chaiyn-prod-nat (auto IPs) |
 | Route Table (private) | Routes through NAT GW | Cloud NAT + Router | Automatic, no route table needed |
 | Security Group | Stateful, per-instance | VPC Firewall Rules | Stateful, tag-based |
 | ECS Cluster (sl-api-prod) | EC2 Launch Type | GKE Node Pool | general-pool (e2-standard-4) |
@@ -185,7 +185,7 @@ In AWS, private subnets need a route table pointing `0.0.0.0/0` → NAT Gateway.
 In AWS ECS, task IPs come from the subnet CIDR. In GCP VPC-native GKE, pod IPs come from a secondary IP range (`10.101.0.0/16`) attached to the node subnet. This avoids exhausting the node subnet's `/24`. Note: the pod range must not overlap with the VPC CIDR (`10.100.0.0/16`) — hence using `10.101.0.0/16`.
 
 **4. Security Groups → Firewall Rules (tag-based).**
-AWS security groups are attached to ENIs. GCP firewall rules are attached to the VPC and scoped by network tags on instances. All GKE nodes get the tag `ximkart-prod-gke-node`, and all 8 firewall rules target that tag.
+AWS security groups are attached to ENIs. GCP firewall rules are attached to the VPC and scoped by network tags on instances. All GKE nodes get the tag `chaiyn-prod-gke-node`, and all 8 firewall rules target that tag.
 
 ---
 
@@ -270,12 +270,12 @@ AWS security groups are attached to ENIs. GCP firewall rules are attached to the
 
 **Two subnets created in prod:**
 
-1. `ximkart-prod-gke-nodes` — `10.100.28.0/22`
+1. `chaiyn-prod-gke-nodes` — `10.100.28.0/22`
    - `private_ip_google_access = true` → Private Google Access enabled
    - `enable_flow_logs = true` → VPC flow logs at 50% sampling every 5 seconds
    - Two secondary ranges attached: `gke-pods` and `gke-services`
 
-2. `ximkart-prod-reserved` — `10.100.40.0/24`
+2. `chaiyn-prod-reserved` — `10.100.40.0/24`
    - `private_ip_google_access = true`
    - No secondary ranges (not used for GKE)
    - No flow logs (not active)
@@ -304,12 +304,12 @@ Without secondary ranges, GKE would use "routes-based" networking where pod IPs 
 
 **What it creates:** One Cloud Router and one Cloud NAT gateway.
 
-**Cloud Router (`ximkart-prod-router`):**
+**Cloud Router (`chaiyn-prod-router`):**
 - Regional BGP router. Required as the infrastructure layer for Cloud NAT.
 - BGP ASN: `64514` (private-use range 64512–65534).
 - Even though BGP is not actively used now, the router is ready for future VPN or Interconnect attachments.
 
-**Cloud NAT (`ximkart-prod-nat`):**
+**Cloud NAT (`chaiyn-prod-nat`):**
 
 | Setting | Value | Why |
 |---|---|---|
@@ -328,7 +328,7 @@ Cloud NAT is regional — it doesn't live in a specific subnet. It's attached to
 **Path:** `modules/firewall/`  
 **Terraform resource:** `google_compute_firewall` × 8
 
-All rules are **tag-based** — they target instances with the network tag `ximkart-prod-gke-node`. All GKE nodes automatically get this tag.
+All rules are **tag-based** — they target instances with the network tag `chaiyn-prod-gke-node`. All GKE nodes automatically get this tag.
 
 See [Section 10](#10-firewall-rules--complete-reference) for the full firewall reference table.
 
@@ -598,18 +598,18 @@ Any traffic not matching the 7 allow rules hits the explicit deny-all at priorit
 
 ## 10. Firewall Rules — Complete Reference
 
-All rules target network tag: `ximkart-prod-gke-node`
+All rules target network tag: `chaiyn-prod-gke-node`
 
 | # | Rule Name | Direction | Source/Dest | Protocol/Ports | Priority | Purpose |
 |---|---|---|---|---|---|---|
-| 1 | `ximkart-prod-gke-master-to-nodes` | INGRESS | `172.16.0.0/28` (control plane) | TCP: 443, 8443, 9443, 10250, 15017 | 1000 | Control plane reaches kubelet API, webhooks, metrics server |
-| 2 | `ximkart-prod-gke-nodes-to-nodes` | INGRESS | `10.100.28.0/22` (node subnet) | TCP/UDP: all, ICMP | 1000 | Node-to-node communication for DaemonSets, kubelet, kube-proxy |
-| 3 | `ximkart-prod-gke-pods-to-pods` | INGRESS | `10.101.0.0/16` (pod range) | TCP/UDP: all, ICMP | 1000 | Pod-to-pod traffic (VPC-native alias IPs) |
-| 4 | `ximkart-prod-gke-allow-health-checks` | INGRESS | `35.191.0.0/16`, `130.211.0.0/22` | TCP: all | 1000 | GCP load balancer health check probes |
-| 5 | `ximkart-prod-gke-nodes-to-master` | EGRESS | `172.16.0.0/28` (control plane) | TCP: 443, 10250 | 1000 | Nodes register with, and report to, control plane |
-| 6 | `ximkart-prod-gke-nodes-to-google-apis` | EGRESS | `199.36.153.4/30`, `199.36.153.8/30`, `34.126.0.0/18` | TCP: 443 | 1000 | Private Google Access to Cloud APIs |
-| 7 | `ximkart-prod-gke-nodes-internet-egress` | EGRESS | `0.0.0.0/0` | TCP: 80, 443 | 1100 | Pull container images, reach external APIs via Cloud NAT |
-| 8 | `ximkart-prod-gke-deny-all-ingress` | INGRESS | `0.0.0.0/0` | ALL | **65534** | Default deny — all unlisted ingress blocked and logged |
+| 1 | `chaiyn-gke-prod-master-to-nodes` | INGRESS | `172.16.0.0/28` (control plane) | TCP: 443, 8443, 9443, 10250, 15017 | 1000 | Control plane reaches kubelet API, webhooks, metrics server |
+| 2 | `chaiyn-prod-gke-nodes-to-nodes` | INGRESS | `10.100.28.0/22` (node subnet) | TCP/UDP: all, ICMP | 1000 | Node-to-node communication for DaemonSets, kubelet, kube-proxy |
+| 3 | `chaiyn-gke-prod-pods-to-pods` | INGRESS | `10.101.0.0/16` (pod range) | TCP/UDP: all, ICMP | 1000 | Pod-to-pod traffic (VPC-native alias IPs) |
+| 4 | `chaiyn-gke-prod-allow-health-checks` | INGRESS | `35.191.0.0/16`, `130.211.0.0/22` | TCP: all | 1000 | GCP load balancer health check probes |
+| 5 | `chaiyn-prod-gke-nodes-to-master` | EGRESS | `172.16.0.0/28` (control plane) | TCP: 443, 10250 | 1000 | Nodes register with, and report to, control plane |
+| 6 | `chaiyn-prod-gke-nodes-to-google-apis` | EGRESS | `199.36.153.4/30`, `199.36.153.8/30`, `34.126.0.0/18` | TCP: 443 | 1000 | Private Google Access to Cloud APIs |
+| 7 | `chaiyn-prod-gke-nodes-internet-egress` | EGRESS | `0.0.0.0/0` | TCP: 80, 443 | 1100 | Pull container images, reach external APIs via Cloud NAT |
+| 8 | `chaiyn-gke-prod-deny-all-ingress` | INGRESS | `0.0.0.0/0` | ALL | **65534** | Default deny — all unlisted ingress blocked and logged |
 
 **Priority note:** Lower number = higher priority. Rule 8 at 65534 is evaluated last — only if no other rule matched. Rules 1–4 at 1000 are evaluated first.
 
@@ -639,18 +639,18 @@ All variables are defined in `environments/prod/variables.tf` and set in `terraf
 | `project_id` | — | **YES** | GCP Project ID. No default — must be set. |
 | `region` | `asia-south1` | No | GCP region |
 | `environment` | `prod` | No | Environment label |
-| `vpc_name` | `ximkart-prod-vpc` | No | VPC name |
-| `gke_node_subnet_name` | `ximkart-prod-gke-nodes` | No | Primary node subnet name |
+| `vpc_name` | `chaiyn-prod-vpc` | No | VPC name |
+| `gke_node_subnet_name` | `chaiyn-prod-gke-nodes` | No | Primary node subnet name |
 | `gke_node_subnet_cidr` | `10.100.28.0/22` | No | Primary node subnet CIDR |
-| `future_subnet_name` | `ximkart-prod-reserved` | No | Reserved subnet name |
+| `future_subnet_name` | `chaiyn-prod-reserved` | No | Reserved subnet name |
 | `future_subnet_cidr` | `10.100.40.0/24` | No | Reserved subnet CIDR |
 | `pods_secondary_range_name` | `gke-pods` | No | Pod range name (must match GKE config) |
 | `pods_cidr` | `10.101.0.0/16` | No | Pod CIDR |
 | `services_secondary_range_name` | `gke-services` | No | Service range name |
 | `services_cidr` | `10.102.0.0/20` | No | Service CIDR |
-| `router_name` | `ximkart-prod-router` | No | Cloud Router name |
-| `nat_name` | `ximkart-prod-nat` | No | Cloud NAT name |
-| `cluster_name` | `ximkart-prod-gke` | No | GKE cluster name |
+| `router_name` | `chaiyn-prod-router` | No | Cloud Router name |
+| `nat_name` | `chaiyn-prod-nat` | No | Cloud NAT name |
+| `cluster_name` | `chaiyn-gke-prod` | No | GKE cluster name |
 | `master_ipv4_cidr_block` | `172.16.0.0/28` | No | Control plane CIDR |
 | `master_authorized_networks` | `[{10.100.0.0/16}]` | No | CIDRs allowed to reach API server |
 | `release_channel` | `REGULAR` | No | GKE release channel |
@@ -662,7 +662,7 @@ All variables are defined in `environments/prod/variables.tf` and set in `terraf
 | `app_pool_machine_type` | `e2-standard-4` | No | App pool VM size |
 | `app_pool_min_nodes` | `2` | No | App pool min nodes/zone |
 | `app_pool_max_nodes` | `10` | No | App pool max nodes/zone |
-| `node_tags` | `["ximkart-prod-gke-node"]` | No | Network tags on all nodes |
+| `node_tags` | `["chaiyn-prod-gke-node"]` | No | Network tags on all nodes |
 | `node_labels` | see tfvars.example | No | Labels on all nodes |
 
 ---
@@ -721,12 +721,12 @@ GKE nodes need a service account with minimal permissions:
 
 ```bash
 # Create the service account
-gcloud iam service-accounts create ximkart-prod-gke-nodes \
+gcloud iam service-accounts create chaiyn-prod-gke-nodes \
   --display-name="GKE Node Service Account" \
   --project=YOUR-PROJECT-ID
 
 # Grant required roles
-SA="ximkart-prod-gke-nodes@YOUR-PROJECT-ID.iam.gserviceaccount.com"
+SA="chaiyn-prod-gke-nodes@YOUR-PROJECT-ID.iam.gserviceaccount.com"
 
 gcloud projects add-iam-policy-binding YOUR-PROJECT-ID \
   --member="serviceAccount:${SA}" --role="roles/logging.logWriter"
@@ -765,7 +765,7 @@ terraform apply
 terraform output kubectl_config_command
 
 # Run it — example:
-gcloud container clusters get-credentials ximkart-prod-gke \
+gcloud container clusters get-credentials chaiyn-gke-prod \
   --region asia-south1 \
   --project YOUR-PROJECT-ID
 
@@ -818,7 +818,7 @@ Then `terraform apply`.
 
 ### Enable Remote State (Recommended Before Going Live)
 
-1. Create a GCS bucket: `gsutil mb gs://ximkart-prod-tf-state`
+1. Create a GCS bucket: `gsutil mb gs://chaiyn-tf-state`
 2. Uncomment the backend block in `versions.tf`
 3. Run `terraform init -migrate-state`
 

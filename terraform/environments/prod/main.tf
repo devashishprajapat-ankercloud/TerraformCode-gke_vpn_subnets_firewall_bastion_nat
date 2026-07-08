@@ -16,7 +16,7 @@ module "vpc" {
 
   project_id   = var.project_id
   vpc_name     = var.vpc_name
-  description  = "Production VPC — ximkart GKE platform (migrated from AWS STPL-PROD-VPC)"
+  description  = "Production VPC — chaiyn GKE platform (migrated from AWS STPL-PROD-VPC)"
   routing_mode = "REGIONAL"
 }
 
@@ -40,7 +40,7 @@ module "subnets" {
       name                  = var.gke_node_subnet_name
       region                = var.region
       cidr                  = var.gke_node_subnet_cidr
-      description           = "GKE node subnet — primary nodes subnet for ximkart-prod-gke"
+      description           = "GKE node subnet — primary nodes subnet for chaiyn-gke-prod"
       private_google_access = true
       enable_flow_logs      = true
       secondary_ranges = [
@@ -128,7 +128,7 @@ module "gke" {
   project_id   = var.project_id
   region       = var.region
   cluster_name = var.cluster_name
-  description  = "Private regional GKE cluster — ximkart production (migrated from ECS)"
+  description  = "Private regional GKE cluster — chaiyn production (migrated from ECS)"
 
   network    = module.vpc.vpc_id
   subnetwork = module.subnets.subnet_ids[var.gke_node_subnet_name]

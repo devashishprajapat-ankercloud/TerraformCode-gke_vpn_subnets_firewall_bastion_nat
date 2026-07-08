@@ -8,7 +8,7 @@
 # CIDR design:
 #   VPC:               10.200.0.0/16       (65,534 IPs)
 #   Node subnet:       10.200.28.0/22      (1,022 IPs — GKE worker nodes)
-#   Bastion subnet:    10.200.32.0/28      (14 usable IPs — dedicated, isolated)
+#   Bastion subnet:    10.200.50.0/28      (14 usable IPs — dedicated, isolated)
 #   Reserved subnet:   10.200.40.0/24      (future workloads)
 #   Pod range:         10.201.0.0/16       (secondary range, 65,536 pod IPs)
 #   Service range:     10.202.0.0/20       (secondary range, 4,096 ClusterIP IPs)
@@ -50,7 +50,7 @@ master_authorized_networks = [
     display_name = "stage-vpc"
   },
   {
-    cidr_block   = "10.200.32.0/28"
+    cidr_block   = "10.200.50.0/28"
     display_name = "stage-bastion-subnet"
   }
 ]
@@ -88,7 +88,7 @@ bastion_zone         = "asia-south1-a"
 bastion_machine_type = "e2-medium"
 bastion_boot_image   = "debian-cloud/debian-12"
 bastion_disk_size_gb = 20
-bastion_subnet_cidr  = "10.200.32.0/28"
+bastion_subnet_cidr  = "10.200.50.0/28"
 
 # Your GCP identity for IAP SSH access.
 # Find it: gcloud auth list
